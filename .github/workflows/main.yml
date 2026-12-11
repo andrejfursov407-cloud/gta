@@ -1,0 +1,28 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+    - name: Скачать код
+      uses: actions/checkout@v4
+
+    - name: Настройка CMake
+      run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+    - name: Компиляция EXE
+      run: cmake --build build --config Release
+
+    - name: Упаковать готовый EXE
+      uses: actions/upload-artifact@v4
+      with:
+        name: game-windows-exe
+        path: |
+          build/Release/*.exe
+          build/Release/*.dll
