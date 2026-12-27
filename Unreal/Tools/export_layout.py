@@ -4,7 +4,7 @@ Usage: python3 Unreal/Tools/export_layout.py (requires a C++17 compiler).
 The source slice has no Raylib calls; the original formulas are preserved.
 """
 from pathlib import Path
-import subprocess, tempfile, os
+import subprocess, tempfile, os, sys, re, math
 root=Path(__file__).resolve().parents[2]
 source=(root/'main.cpp').read_text(encoding='utf-8')
 a=source.index('static inline float Cl(')
@@ -48,4 +48,17 @@ with tempfile.TemporaryDirectory() as d:
  subprocess.run([os.environ.get('CXX','g++'),'-std=c++17','-O2','-I',str(root),str(p),'-o',str(executable)],check=True)
  out=subprocess.check_output([str(executable)])
  dest=root/'Unreal/Source/GTALipetsk/Private/CityLayout.generated.inl'
- dest.write_bytes(out)
+ if '--check' in sys.argv:
+  # Compiler/libm changes can shift single-precision coordinates by fractions of a millimetre.
+  # Check the topology, row count, order, discrete values, and numeric values within 2 mm.
+  original=dest.read_text(encoding='utf-8'); generated=out.decode('utf-8')
+  pattern=r'[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?f\b'
+  if re.sub(pattern,'<float>',original)!=re.sub(pattern,'<float>',generated):
+   raise SystemExit('Export structure or discrete fields changed')
+  old=[float(v[:-1]) for v in re.findall(pattern,original)]
+  new=[float(v[:-1]) for v in re.findall(pattern,generated)]
+  if len(old)!=len(new) or any(not math.isclose(a,b,abs_tol=.002,rel_tol=0) for a,b in zip(old,new)):
+   raise SystemExit('Export coordinates differ by more than 2 mm')
+  print('Layout export checked: identical structure and coordinates within 2 mm')
+ else:
+  dest.write_bytes(out)
