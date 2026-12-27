@@ -21,6 +21,8 @@
 #include "city_audio.hpp"
 #include "city_radio.hpp"
 #include "city_economy.hpp"
+#include "city_roadworks.hpp"
+#include "city_services.hpp"
 
 // ----------------------------------------------------------------------------
 //  Математика
@@ -69,7 +71,11 @@ static std::vector<Node> nodes;
 static std::vector<Edge> edges;
 static Vector2 g_lotPos{0, 0}; static int g_lotEdge = -1;   // штрафстоянка (подъезд и точка эвакуатора)
 static std::vector<int> g_edgeCnt;   // сколько мероприятий перекрыли участок дороги
-static bool EdgeBlocked(int e) { return e >= 0 && e < (int)g_edgeCnt.size() && g_edgeCnt[e] > 0; }
+static city::Roadworks g_roadworks;
+static bool g_roadworksPanel=false;
+static int g_roadworkSelected=-1;
+static bool RoadRepairBlocked(int e) {return g_roadworks.closed(e);}
+static bool EdgeBlocked(int e) { return RoadRepairBlocked(e)||(e >= 0 && e < (int)g_edgeCnt.size() && g_edgeCnt[e] > 0); }
 static bool InLot(Vector2 p, float m) { Vector2 c{(508.f - 274.5f) * 2.f, (330.f - 206.f) * 2.f}; return fabsf(p.x - c.x) < 35.f + m && fabsf(p.y - c.y) < 22.f + m; }
 static std::vector<Building> blds;
 static std::vector<Tree> trees;
@@ -78,6 +84,10 @@ static std::vector<Pole> poles;
 struct StationPlace {Vector2 p{0,0}; float yaw=0; bool valid=false;};
 static std::array<StationPlace,city::Municipal::stationCount> g_stations;
 static city::Municipal g_cityGov;
+static city::CityServices g_cityServices;
+static bool g_servicesPanel=false;
+static int g_municipalRally=-1, g_municipalRallyGeneration=0;
+static std::string g_servicesNotice;
 static bool g_mayor=false, g_mayorPanel=false;
 static float g_transitTimer=0.f;
 static const char* STATION_NAMES[]={"АЗС 01 • Южная","АЗС 02 • Центральная","АЗС 03 • Восточная"};
@@ -977,12 +987,24 @@ static void ResetNavigation() {
     g_delivery = false; g_deliveryReward = 0; g_deliveries = 0;
     g_bigMap = false; g_navRefresh = 0.f;
 }
-static void BuildNavGraph() {
-    g_navGraph.assign(nodes.size(), {});
-    for (const Edge& e : edges) {
-        g_navGraph[e.a].push_back({e.b, e.len});
-        g_navGraph[e.b].push_back({e.a, e.len});
+static city::Graph RepairGraph(int omit=-1,bool accountEvents=false) {
+    city::Graph graph(nodes.size());
+    for(int i=0;i<(int)edges.size();++i) {
+        if(i==omit||RoadRepairBlocked(i)||(accountEvents&&i<(int)g_edgeCnt.size()&&g_edgeCnt[i]>0))continue;
+        const Edge& e=edges[i];
+        graph[e.a].push_back({e.b,e.len});
+        graph[e.b].push_back({e.a,e.len});
     }
+    return graph;
+}
+static void BuildNavGraph() {g_navGraph=RepairGraph();}
+static bool RoadworkEligible(int i) {
+    if(i<0||i>=(int)edges.size()||i==g_lotEdge||EdgeBlocked(i))return false;
+    const Edge& e=edges[i];
+    if(e.len<45.f||nodes[e.a].border||nodes[e.b].border)return false;
+    // Keep fuel outlets accessible, and only close an edge on an existing alternative loop.
+    for(const auto& st:g_stations)if(st.valid&&DistSeg(st.p,nodes[e.a].p,nodes[e.b].p,nullptr)<e.hw+19.f)return false;
+    return !city::shortestRoute(RepairGraph(i,true),e.a,e.b).nodes.empty();
 }
 static void UpdateNavigation(float dt);
 static void ToggleMap(bool open) {
@@ -994,6 +1016,7 @@ static bool HasWaypoint() { return g_navTarget >= 0 && g_navTarget < (int)nodes.
 static Vector2 NavTargetPos(){return g_fuelTarget>=0&&g_fuelTarget<city::Municipal::stationCount?g_stations[g_fuelTarget].p:nodes[g_navTarget].p;}
 static void ToggleMayorPanel(bool open) {
     g_mayorPanel=open;
+    if(!open){g_roadworksPanel=false;g_servicesPanel=false;g_servicesNotice.clear();}
     if(open)EnableCursor();
     else {DisableCursor(); g_skipMouse=3;}
 }
@@ -1062,9 +1085,11 @@ static void ResetFeatures();
 static void ResetCity();
 static void ResetJobs();
 static void NewGame() {
-    pl = Player(); ResetPlayer(); pl.money = 0; ResetFeatures(); ResetCity(); ResetJobs();
+    pl = Player(); ResetPlayer(); pl.money = 0; ResetFeatures();
+    g_roadworks.reset(edges.size()); g_roadworksPanel=false; g_roadworkSelected=-1;
+    ResetCity(); ResetJobs();
     ResetNavigation(); BuildNavGraph(); g_clockOff = 0;
-    g_cityGov=city::Municipal{}; g_mayor=false; g_mayorPanel=false; g_transitTimer=12.f;
+    g_cityGov=city::Municipal{}; g_cityServices=city::CityServices{}; g_municipalRally=-1; g_municipalRallyGeneration=0; g_servicesPanel=false; g_servicesNotice.clear(); g_mayor=false; g_mayorPanel=false; g_transitTimer=12.f;
     BuildTraffic(); BuildPeds(); BuildPickups();
     ComputePlayerDist();
     g_inGame = true; g_msg[0] = 0; g_time = 0;
@@ -1439,7 +1464,8 @@ static void UpdateDrones(float dt) {
 // ---- экстренные службы -----------------------------------------------------------------
 static int CountService(int type) { int n = 0; for (const Car& c : cars) if (c.type == type && c.mode == M_EMERG) n++; return n; }
 static bool Dispatch(int type, Vector2 dest, int kind, int pedIdx) {
-    if (CountService(type) >= 2 + ((type>=6&&type<=8)?g_cityGov.serviceExtra():0) || cars.size() > 170) return false;
+    const int limit=(type>=6&&type<=8)?g_cityServices.capacity(type-6,g_cityGov):2;
+    if (CountService(type) >= limit || cars.size() > 170) return false;
     Car c; c.type = type; c.mode = M_EMERG; c.dest = dest; c.destKind = kind; c.targetPed = pedIdx;
     c.col = type == 3 ? C(240, 240, 244) : (type == 6 ? C(240, 240, 242) : (type == 7 ? C(200, 30, 30) : C(236, 120, 30)));
     for (int tries = 0; tries < 30; tries++) { PlaceCarOnRoad(c, true); if (Dist(c.p, dest) < 280.f) break; }      // выезжает не слишком далеко от места вызова
@@ -1449,9 +1475,11 @@ static bool Dispatch(int type, Vector2 dest, int kind, int pedIdx) {
         std::swap(c.from, c.to); c.p = c.p - RightOf(dir) * (2.f * c.lane); c.yaw = atan2f(-dir.x, -dir.y);
     }
     cars.push_back(c);
+    if(type>=6&&type<=8)g_cityServices.called(type-6);
     return true;
 }
 static void ServiceAction(Car& c) {
+    if(c.type>=6&&c.type<=8)g_cityServices.completed(c.type-6);
     Vector2 pp = PlayerPos();
     if (c.type == 3) { AccidentDpsArrived((int)(&c - &cars[0])); return; }
     if (c.type == 6) {
@@ -2228,8 +2256,10 @@ static void NextNode(Car& c) {
     bool routed = (c.mode == M_CHASE || c.mode == M_EMERG);
     for (const Link& l : n.adj) if (l.n != c.from && (routed || !EdgeBlocked(l.e))) cand.push_back(&l);
     if (cand.empty()) {
-        if (!routed) { PlaceCarOnRoad(c, true); return; }
-        for (const Link& l : n.adj) cand.push_back(&l);
+        if (!routed) {
+            for(const Link& l:n.adj)if(!EdgeBlocked(l.e))cand.push_back(&l);
+            if(cand.empty()){PlaceCarOnRoad(c,true);return;}
+        } else for (const Link& l : n.adj) cand.push_back(&l);
     }
     const Link* pick = cand[Ri((int)cand.size())];
     const std::vector<float>* rt = nullptr;
@@ -2377,6 +2407,19 @@ static void ExitCar() {
     g_camYaw = c.yaw;
 }
 
+// Local game-space closure envelope; let vehicles already on site leave safely.
+// This is only enforced on civilian player driving; emergency access is unaffected.
+static bool EntersRepairZone(Vector2 before,Vector2 after) {
+    for(int i=0;i<(int)edges.size();++i)if(RoadRepairBlocked(i)) {
+        const Edge& e=edges[i]; Vector2 a=nodes[e.a].p, r=RightOf(e.d);
+        auto inside=[&](Vector2 p) {
+            Vector2 v=p-a; float u=Dot(v,e.d), lateral=fabsf(Dot(v,r));
+            return u>10.f&&u<e.len-10.f&&lateral<e.hw+1.f;
+        };
+        if(!inside(before)&&inside(after))return true;
+    }
+    return false;
+}
 static void DrivePlayer(Car& c, float dt) {
     const CarType& T = CT[c.type];
     float thr = (IsKeyDown(KEY_W) || IsKeyDown(KEY_UP) ? 1.f : 0.f) - (IsKeyDown(KEY_S) || IsKeyDown(KEY_DOWN) ? 1.f : 0.f);
@@ -2399,7 +2442,11 @@ static void DrivePlayer(Car& c, float dt) {
     float grip = 1.f / (1.f + fabsf(c.speed) * 0.045f);
     c.yaw += c.steer * grip * (c.speed / 4.2f) * dt * 2.1f * (fabsf(c.speed) < 0.2f ? 0.f : 1.f);
     Vector2 f = Fwd(c.yaw);
-    c.p = c.p + f * (c.speed * dt);
+    Vector2 next=c.p+f*(c.speed*dt);
+    if(!IsPol(c.type)&&c.type!=6&&c.type!=7&&c.type!=8&&EntersRepairZone(c.p,next)) {
+        c.speed=0.f;
+        if(g_msgT<=0)Msg("ДПС: ремонт дороги, следуйте объезду",3.f);
+    } else c.p=next;
     c.wheel += c.speed * dt;
     if(c.fuel>0.f){
         c.fuel=std::max(0.f,c.fuel-city::fuelUse(c.speed,thr,dt));
@@ -2608,7 +2655,7 @@ static void UpdatePickups(float dt) {
 }
 
 static void RespawnPlayer(bool wasted) {
-    g_mayorPanel=false; g_delivery = false; g_deliveryReward = 0; ClearWaypoint();
+    g_mayorPanel=false; g_roadworksPanel=false; g_roadworkSelected=-1; g_servicesPanel=false; g_servicesNotice.clear(); g_delivery = false; g_deliveryReward = 0; ClearWaypoint();
     if (pl.car >= 0) { cars[pl.car].mode = M_PARK; }
     int fine = wasted ? 500 : 300; pl.money -= std::min(pl.money, fine);
     ResetPlayer();
@@ -2701,8 +2748,65 @@ static void MayorToggleJob() {
     g_mayor=true;g_cityGov.salaryTimer=0.f;
     Msg("Вы заняли должность мэра. Управляйте бюджетом и поставками",4.f);
 }
+static bool ApplyRoadwork(int i,int action) {
+    if(!g_mayor||pl.wanted||!g_roadworks.valid(i))return false;
+    bool ok=false;
+    switch(action) {
+        case 0:ok=g_roadworks.begin(i,edges[i].len,RoadworkEligible(i),g_cityGov.treasury,g_cityGov.approval);break;
+        case 1:ok=g_roadworks.pause(i,g_cityGov.approval);break;
+        case 2:ok=g_roadworks.resume(i);break;
+        case 3:ok=g_roadworks.release(i,g_cityGov.approval);break;
+        case 4:ok=g_roadworks.cancel(i,g_cityGov.approval);break;
+    }
+    if(ok){BuildNavGraph();RecalculateNavigation();}
+    return ok;
+}
+// Only event duration/administrative status is affected. Existing cleanup
+// removes barriers and returns peaceful event participants to normal life.
+static void ConcludeMunicipalRally() {
+    for(auto it=g_evts.begin();it!=g_evts.end();++it) {
+        if(it->id!=g_municipalRally||it->type!=1)continue;
+        if(it->active)it->dur=std::min(it->dur,it->t+3.f);
+        else { g_evts.erase(it);g_municipalRally=-1; }
+        return;
+    }
+}
+static void SyncMunicipalRally(bool activeWorld) {
+    if(g_municipalRally>=0) {
+        bool exists=false;
+        for(const auto& e:g_evts)if(e.id==g_municipalRally&&e.type==1)exists=true;
+        if(!exists) {
+            g_municipalRally=-1;
+            if(g_municipalRallyGeneration==g_cityServices.demonstrations)g_cityServices.concludeNaturally();
+        }
+    }
+    if(!activeWorld||g_municipalRally>=0)return;
+    for(const auto& e:g_evts)if(e.type==1) {
+        if(!g_cityServices.protestActive)g_cityServices.openProtest();
+        g_municipalRally=e.id;
+        g_municipalRallyGeneration=g_cityServices.demonstrations;
+        return;
+    }
+    if(g_cityServices.protestActive&&g_evts.empty()&&CreateEvent(1,MON,false)) {
+        g_municipalRally=g_evts.back().id;
+        g_municipalRallyGeneration=g_cityServices.demonstrations;
+    }
+}
 static void UpdateMunicipal(float dt,bool activeWorld) {
     g_cityGov.tick(dt);
+    auto changes=g_cityServices.tick(dt,g_cityGov);
+    if(changes.naturalConclusion)ConcludeMunicipalRally();
+    SyncMunicipalRally(activeWorld);
+    if(g_mayor) {
+        if(changes.newOutages>0)Msg("ЖКХ: зарегистрирован сбой городской услуги",4.f);
+        else if(changes.newProtest)Msg("В городе выросло недовольство. Откройте раздел ЖКХ и службы",4.f);
+    }
+    for(int i=0;i<(int)g_roadworks.sites.size();++i) {
+        auto old=g_roadworks.sites[i].state;
+        g_roadworks.tick(i,edges[i].len,dt);
+        if(old==city::RepairState::Active&&g_roadworks.sites[i].state==city::RepairState::Ready)
+            Msg("Ремонт завершён. Откройте дорогу в мэрии",4.f);
+    }
     if(g_mayor&&pl.wanted==0){
         g_cityGov.salaryTimer+=dt;
         if(g_cityGov.salaryTimer>=60.f){g_cityGov.salaryTimer=0;if(g_cityGov.treasury>=450.f){g_cityGov.treasury-=450.f;pl.money+=450;Msg("Зарплата мэра: +450 ₽",2.5f);}}
@@ -2962,6 +3066,70 @@ static void DrawStreetDetail(const Edge& e, Vector2 cam, bool shadow) {
         }
     }
 }
+// Visible roadworks and municipal traffic-control staff. These models are purely
+// fictional decoration; closure/traffic decisions use the road graph above.
+static void DrawRoadworksDecor(Vector2 cam,bool shadow,double time) {
+    for(int i=0;i<(int)g_roadworks.sites.size();++i) {
+        const auto& job=g_roadworks.sites[i];
+        if(job.state==city::RepairState::Available)continue;
+        const Edge& e=edges[i];Vector2 a=nodes[e.a].p, mid=a+e.d*(e.len*.5f), r=RightOf(e.d);
+        if(Dist(mid,cam)>150.f+e.len*.5f)continue;
+        float yaw=atan2f(e.d.x,e.d.y);
+        float len=e.len-22.f;
+        if(!shadow) {
+            // Repair surface is deliberately visual only; old geometry remains the same.
+            GroundSurface(mid.x,.106f,mid.y,yaw,e.hw*1.72f,.009f,len,
+                Mt(job.state==city::RepairState::Complete?C(86,83,79):C(155,113,73),MT_ASPH),g_texAsphalt,4.0f);
+            if(g_roadworks.closed(i)&&job.progress>0) {
+                float done=len*job.progress;
+                Vector2 q=a+e.d*(11.f+done*.5f);
+                GroundSurface(q.x,.118f,q.y,yaw,e.hw*1.72f,.008f,done,
+                    Mt(C(76,73,71),MT_ASPH),g_texAsphalt,4.0f);
+            }
+        }
+        if(!g_roadworks.closed(i))continue;
+        for(int end:{-1,1}) {
+            float u=end<0?10.f:e.len-10.f;
+            Vector2 gate=a+e.d*u;
+            // Traffic gates on the sides leave a clearly marked access lane for the emergency simulation.
+            for(int side:{-1,1}) {
+                Vector2 p=gate+r*(side*e.hw*.66f);
+                BoxW(p.x,.17f,p.y,yaw,1.10f,.34f,.52f,C(86,89,90));
+                BoxW(p.x,.72f,p.y,yaw,1.3f,.21f,.09f,C(236,233,220));
+                for(int n=-2;n<=2;n+=2){
+                    Vector2 stripe=p+r*(n*.25f);
+                    BoxW(stripe.x,.72f,stripe.y,yaw,.24f,.22f,.11f,C(244,115,31));
+                }
+                BoxW(p.x,1.04f,p.y,yaw,.18f,.18f,.18f,Mt(C(253,193,52),MT_EMIS));
+            }
+            Vector2 post=gate+r*(e.hw+1.6f);
+            BoxW(post.x,.8f,post.y,yaw,.1f,1.6f,.10f,Mt(C(90,91,93),MT_METAL));
+            BoxW(post.x,1.45f,post.y,yaw,1.3f,.62f,.13f,C(36,80,170));
+            BoxW(post.x,1.56f,post.y,yaw,.78f,.12f,.15f,C(245,245,230));
+            BoxW(post.x,1.32f,post.y,yaw,.48f,.10f,.15f,C(245,245,230));
+            if(!shadow&&Dist(post,cam)<74.f) {
+                Vector2 officer=post+r*.48f;
+                DrawHuman({officer.x,.1f,officer.y},yaw+(end>0?0.f:PI),0,0,0,
+                          C(215,225,66),C(35,45,65),C(230,193,159),C(25,34,53),C(216,225,66),false);
+            }
+        }
+        const int cones=std::min(16,(int)(len/5.f));
+        for(int k=0;k<cones;k++){
+            Vector2 p=a+e.d*(11.f+(k+.5f)*len/cones)+r*(e.hw*.9f);
+            if(Dist(p,cam)>140.f)continue;
+            DrawCylinder({p.x,.11f,p.y},.15f,.27f,.55f,g_quality==0?5:8,C(245,102,24));
+            DrawCylinder({p.x,.40f,p.y},.17f,.20f,.1f,6,C(232,232,224));
+        }
+        if(!shadow&&Dist(mid,cam)<95.f) {
+            // Parked traffic-control prop near the closed span, well outside driving lanes.
+            Vector2 p=mid+r*(e.hw+2.1f);
+            if(!PointInAnyBuilding(p,1.5f)) {
+                Car marker;marker.p=p;marker.yaw=yaw;marker.type=3;marker.mode=M_PARK;marker.col=C(224,227,229);
+                DrawCar(marker,Dist(p,cam),time);
+            }
+        }
+    }
+}
 static void DrawWorld(bool shadow) {
     double t = GetTime();
     Vector2 cam = shadow ? Vector2{g_cam.target.x, g_cam.target.z} : g_cam2;
@@ -3034,15 +3202,17 @@ static void DrawWorld(bool shadow) {
             } else BoxW(d.p.x, 0.105f, d.p.y, d.yaw, 0.2f, 0.012f, d.len, C(226, 226, 220));
         }
     }
+    DrawRoadworksDecor(cam,shadow,t);
     if(g_quality>0) for(const Edge& e:edges) DrawStreetDetail(e,cam,shadow);
-    // фонари
+    // фонари: сбой электроснабжения отражается на освещении игрового города
+    const bool cityLightsPowered=g_cityServices.utilities[0].outage<=0.f;
     for (const Pole& p : poles) {
         if (Dist(p.p, cam) > LIM(170.f) || !Visible(p.p, 4)) continue;
         BoxW(p.p.x, 4.f, p.p.y, 0, 0.18f, 8.f, 0.18f, Mt(C(80, 82, 88), MT_METAL));
         Vector2 o = Fwd(p.yaw) * 1.1f;
         BoxW(p.p.x + o.x, 8.0f, p.p.y + o.y, p.yaw, 0.3f, 0.2f, 1.4f, Mt(C(90, 92, 98), MT_METAL));
-        BoxW(p.p.x + o.x * 1.7f, 7.85f, p.p.y + o.y * 1.7f, p.yaw, 0.45f, 0.12f, 0.6f, Mt(C(255, 240, 190), MT_EMIS));
-        if (!shadow && g_night > 0.25f) {
+        BoxW(p.p.x + o.x * 1.7f, 7.85f, p.p.y + o.y * 1.7f, p.yaw, 0.45f, 0.12f, 0.6f, cityLightsPowered?Mt(C(255, 240, 190), MT_EMIS):Mt(C(85, 88, 91), MT_METAL));
+        if (cityLightsPowered && !shadow && g_night > 0.25f) {
             DrawCylinder(Vector3{p.p.x + o.x * 1.7f, 0.118f, p.p.y + o.y * 1.7f}, 6.5f, 6.5f, 0.01f, 18, C(255, 214, 150, 22));
             DrawCylinder(Vector3{p.p.x + o.x * 1.7f, 0.122f, p.p.y + o.y * 1.7f}, 3.6f, 3.6f, 0.01f, 16, C(255, 214, 150, 26));
         }
@@ -3466,6 +3636,11 @@ static void DrawMiniMap(int x, int y, int sz) {
         if(g_fuelTarget>=0)DrawLineEx(last,Project(NavTargetPos()),3.f,NavColor());
         Mark(NavTargetPos(), NavColor(), 7.f);
     }
+    for(int i=0;i<(int)edges.size();++i)if(RoadRepairBlocked(i)) {
+        const Edge& e=edges[i];Vector2 a=Project(nodes[e.a].p),b=Project(nodes[e.b].p);
+        DrawLineEx(a,b,5.f,C(190,72,37)); DrawLineEx(a,b,2.f,C(245,186,63));
+        DrawCircleV((a+b)*.5f,4.f,C(38,81,173));
+    }
     for (const Pickup& k : picks) Mark(k.p, C(60, 200, 90), 3.f);
     for (const Evt& e : g_evts) Mark(e.c, C(255, 220, 60), 7.f);
     if (g_duty && g_task.active) Mark(g_task.pos, C(255, 230, 60), 7.f);
@@ -3518,6 +3693,12 @@ static void DrawBigMap() {
     for(int i=0;i<city::Municipal::stationCount;i++)if(g_stations[i].valid) {
         Vector2 q=Project(g_stations[i].p);DrawRectangleRounded({q.x-18,q.y-10,36,20},.35f,4,C(15,35,48));
         TxtC("АЗС",q.x,q.y-8,14,FuelColor(i),false);
+    }
+    for(int i=0;i<(int)edges.size();++i)if(RoadRepairBlocked(i)) {
+        const Edge& e=edges[i];Vector2 a=Project(nodes[e.a].p),b=Project(nodes[e.b].p),q=(a+b)*.5f;
+        DrawLineEx(a,b,7.f,C(122,40,25));DrawLineEx(a,b,4.f,C(237,118,53));
+        DrawRectangleRounded({q.x-18,q.y-10,36,20},.35f,4,C(28,66,146));
+        TxtC("ДПС",q.x,q.y-8,14,WHITE,false);
     }
     Vector2 pp=Project(NavPlayer()), f=Fwd(pl.car>=0?cars[pl.car].yaw:pl.yaw);
     DrawCircleV(pp,9,C(20,30,50)); DrawCircleV(pp,5,WHITE); DrawLineEx(pp,pp+f*20,3,C(255,170,55));
@@ -4062,6 +4243,9 @@ static void DrawPhone() {
             for (const Evt& e : g_evts) if (e.active) L.push_back(std::string("В районе «") + NearestPoi(e.c) + "»: " + EVT_NAMES[e.type] + ". Улицы перекрыты, территория оцеплена.");
             snprintf(b,sizeof(b),"АЗС города: %s. Средняя цена %d ₽/л.",SUPPLY_NAMES[(int)g_cityGov.supply],g_cityGov.unitPrice()); L.push_back(b);
             snprintf(b,sizeof(b),"Городской бюджет %.0f ₽. Рейтинг управления %.0f%%.",g_cityGov.treasury,g_cityGov.approval);L.push_back(b);
+            snprintf(b,sizeof(b),"ЖКХ: доступность %.0f%%, активных сбоев %d, индекс обращений %.0f/100.",g_cityServices.averageAvailability(),g_cityServices.outages(),g_cityServices.complaints);L.push_back(b);
+            if(g_cityServices.protestActive)L.push_back("Жители выражают недовольство. Администрация рассматривает обращения.");
+
             L.push_back(std::string("Погода в игре: ")+WEATHER_NAMES[g_weather]+".");
             for (const std::string& s : L) { y += DrawWrapped("• " + s, px + 16, y, pw - 32, 19, C(30, 30, 40)) + 10; }
         } else if (g_netPage == 2) {
@@ -4269,7 +4453,122 @@ static int UpdateMenu() {
     return act;
 }
 
+static const char* RepairName(city::RepairState s) {
+    switch(s) {
+        case city::RepairState::Active:return "В ремонте";
+        case city::RepairState::Paused:return "Приостановлен";
+        case city::RepairState::Ready:return "Готов к открытию";
+        case city::RepairState::Complete:return "Открыт после ремонта";
+        default:return "Доступен";
+    }
+}
+static Color RepairColor(city::RepairState s) {
+    if(s==city::RepairState::Complete)return C(75,205,158);
+    if(s==city::RepairState::Paused)return C(201,153,86);
+    if(s==city::RepairState::Ready)return C(87,165,240);
+    if(s==city::RepairState::Active)return C(248,135,57);
+    return C(145,164,179);
+}
+static void DrawRoadworksPanel() {
+    int W=GetScreenWidth(),H=GetScreenHeight();
+    float z=Cl(std::min(W/1280.f,H/720.f),.60f,1.25f), m=20*z;
+    const Color light=C(227,240,247), secondary=C(143,171,189), card=C(29,48,66,249);
+    DrawRectangle(0,0,W,H,C(7,15,27,249));
+    DrawRectangleRounded({m,m,W-2*m,H-2*m},.045f,8,C(16,29,44));
+    Txt("ДОРОЖНЫЕ РАБОТЫ / ДПС",m+18*z,m+17*z,30*z,light,false);
+    Txt("Выберите участок на карте. ДПС автоматически направляет движение в объезд.",m+20*z,m+54*z,16*z,secondary,false);
+    if(Btn(W-m-160*z,m+18*z,142*z,35*z,"Назад",17*z,C(45,76,98))) {g_roadworksPanel=false;return;}
+    // Fit map into the left card; the nearest edge is selected only on a real click.
+    float mapW=std::min((W-2*m)*.56f,(H-2*m-110*z)*MAPW/MAPH), mapH=mapW*MAPH/MAPW;
+    Rectangle map{m+18*z,m+90*z,mapW,mapH};
+    auto Project=[&](Vector2 p){Vector2 q=W2M(p);return Vector2{map.x+q.x/MAPW*map.width,map.y+q.y/MAPH*map.height};};
+    if(g_mapTex.id)DrawTexturePro(g_mapTex,{0,0,(float)g_mapTex.width,(float)g_mapTex.height},map,{0,0},0,WHITE);
+    else DrawRectangleRec(map,C(31,43,56));
+    Vector2 mouse=GetMousePosition();
+    if(CheckCollisionPointRec(mouse,map)&&IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        float best=15*z;int pick=-1;
+        for(int i=0;i<(int)edges.size();++i) {
+            const Edge& e=edges[i];
+            float d=DistSeg(mouse,Project(nodes[e.a].p),Project(nodes[e.b].p),nullptr);
+            if(d<best){best=d;pick=i;}
+        }
+        if(pick>=0)g_roadworkSelected=pick;
+    }
+    for(int i=0;i<(int)edges.size();++i) {
+        const Edge& e=edges[i];auto state=g_roadworks.sites[i].state;
+        Vector2 a=Project(nodes[e.a].p),b=Project(nodes[e.b].p);
+        if(i==g_roadworkSelected)DrawLineEx(a,b,8*z,C(244,239,213));
+        if(state==city::RepairState::Available)DrawLineEx(a,b,2*z,C(61,84,108));
+        else DrawLineEx(a,b,5*z,RepairColor(state));
+        if(RoadRepairBlocked(i)) {
+            Vector2 q=(a+b)*.5f;DrawCircleV(q,9*z,C(34,80,170));
+            TxtC("ДПС",q.x,q.y-6*z,11*z,WHITE,false);
+        }
+    }
+    // Highlight the actual alternative road graph route in the same map.
+    if(g_roadworks.valid(g_roadworkSelected)) {
+        const int chosen=g_roadworkSelected;
+        const auto& road=edges[chosen];
+        if(RoadRepairBlocked(chosen)||RoadworkEligible(chosen)) {
+            auto detour=city::shortestRoute(RepairGraph(chosen,true),road.a,road.b);
+            for(size_t n=1;n<detour.nodes.size();++n) {
+                Vector2 a=Project(nodes[detour.nodes[n-1]].p), b=Project(nodes[detour.nodes[n]].p);
+                DrawLineEx(a,b,6*z,C(9,53,62));DrawLineEx(a,b,3*z,NavColor());
+            }
+        }
+    }
+    DrawRectangleLinesEx(map,2,C(83,109,128));
+    if(map.y+map.height+18*z<H-m)Txt("Бирюзовый маршрут — объезд · Оранжевый участок — ремонт",map.x,map.y+map.height+4*z,14*z,C(123,213,193),false);
+    float x=map.x+map.width+16*z,y=map.y,width=W-m-18*z-x,bottom=H-m-17*z;
+    DrawRectangleRounded({x,y,width,bottom-y},.08f,6,card);
+    x+=13*z;y+=8*z;width-=26*z;
+    char b[160];snprintf(b,sizeof(b),"Бюджет: %.0f ₽  |  %d/%d участков",g_cityGov.treasury,g_roadworks.closedCount(),city::Roadworks::limit);
+    Txt(Ell(b,width,17*z).c_str(),x,y,17*z,C(121,230,174),false);y+=29*z;
+    bool authorized=g_mayor&&pl.wanted==0;
+    int i=g_roadworkSelected;
+    if(g_roadworks.valid(i)) {
+        const Edge& e=edges[i];const auto& job=g_roadworks.sites[i];
+        snprintf(b,sizeof(b),"Участок №%02d  ·  %.0f м",i+1,e.len);
+        Txt(b,x,y,23*z,light,false);y+=29*z;
+        Txt(Ell(NearestPoi((nodes[e.a].p+nodes[e.b].p)*.5f),width,17*z).c_str(),x,y,17*z,secondary,false);y+=25*z;
+        Txt(RepairName(job.state),x,y,20*z,RepairColor(job.state),false);y+=29*z;
+        snprintf(b,sizeof(b),"Готовность: %.0f%%",job.progress*100.f);Txt(b,x,y,16*z,light,false); y+=23*z;
+        DrawRectangleRounded({x,y,width,8*z},.9f,4,C(51,64,78));if(job.progress>0)DrawRectangleRounded({x,y,width*job.progress,8*z},.9f,4,RepairColor(job.state));y+=18*z;
+        bool open=job.state==city::RepairState::Available;
+        if(open) {
+            bool eligible=RoadworkEligible(i);
+            snprintf(b,sizeof(b),"Стоимость: %.0f ₽",city::Roadworks::price(e.len));Txt(b,x,y,17*z,light,false);y+=26*z;
+            if(eligible) {
+                auto detour=city::shortestRoute(RepairGraph(i,true),e.a,e.b);
+                snprintf(b,sizeof(b),"Объезд: %.0f м через %zu узлов",detour.length,detour.nodes.size());
+                Txt(Ell(b,width,16*z).c_str(),x,y,16*z,secondary,false);
+            } else Txt(Ell("Нельзя перекрыть: нет объезда или важных доступов",width,15*z).c_str(),x,y,15*z,C(255,176,94),false);
+            y+=24*z;
+            if(Btn(x,y,width,37*z,"Начать ремонт",18*z,authorized&&eligible?C(30,145,116):C(72,81,91))) {
+                if(!ApplyRoadwork(i,0))Msg("Ремонт недоступен: проверьте бюджет, объезд и число участков",4.f);
+            }
+            y+=42*z;
+        } else if(job.state!=city::RepairState::Complete) {
+            Txt("ДПС: объезд действует",x,y,18*z,C(115,170,250),false);y+=28*z;
+            int action=job.state==city::RepairState::Active?1:job.state==city::RepairState::Paused?2:3;
+            const char* label=action==1?"Приостановить":action==2?"Возобновить":"Принять работы и открыть";
+            if(Btn(x,y,width,37*z,label,17*z,authorized?C(30,145,116):C(72,81,91)))ApplyRoadwork(i,action);
+            y+=42*z;
+            if(Btn(x,y,width,34*z,"Отменить без возврата средств",16*z,authorized?C(154,75,47):C(72,81,91)))ApplyRoadwork(i,4);
+            y+=39*z;
+        }
+    } else {Txt("Выберите дорогу на карте",x,y,19*z,light,false);y+=30*z;}
+    if(y+24*z<bottom) {
+        Txt(authorized?"При паузе объезд остаётся активным.":"Управление доступно только мэру.",x,y,15*z,secondary,false);y+=24*z;
+        if(y+21*z<bottom)Txt("Служебный проезд сохранён.",x,y,15*z,secondary,false);
+    }
+    if(g_msgT>0&&g_msg[0])TxtC(Ell(g_msg,W-60*z,16*z).c_str(),W*.5f,H-m-12*z,16*z,C(255,196,115),false);
+}
+#include "city_services_ui.inl"
+
 static void DrawMayorPanel() {
+    if(g_servicesPanel){DrawCityServicesPanel();return;}
+    if(g_roadworksPanel){DrawRoadworksPanel();return;}
     const int W=GetScreenWidth(),H=GetScreenHeight();
     const float z=Cl(std::min(W/1280.f,H/720.f),.60f,1.25f);
     const float margin=20.f*z, px=margin, py=margin, pw=W-2*margin, ph=H-2*margin;
@@ -4280,7 +4579,9 @@ static void DrawMayorPanel() {
     Txt("Мэрия  •  городская экономическая симуляция",px+20*z,py+51*z,15*z,secondary,false);
     const float roleW=212*z;
     if(Btn(px+pw-roleW-18*z,py+17*z,roleW,40*z,g_mayor?"Покинуть должность":"Стать мэром",18*z,g_mayor?C(75,92,109):C(33,147,127)))MayorToggleJob();
-    float metricY=py+80*z, metricW=(pw-62*z)/3.f, metricH=72*z;
+    if(Btn(px+pw-184*z-18*z,py+57*z,184*z,21*z,"Дорожные работы",15*z,C(45,101,110))) {g_roadworksPanel=true;g_roadworkSelected=-1;return;}
+    if(Btn(px+pw-184*z-18*z-166*z-8*z,py+57*z,166*z,21*z,"ЖКХ и службы",15*z,C(45,101,110))) {g_servicesPanel=true;g_servicesNotice.clear();return;}
+    float metricY=py+85*z, metricW=(pw-62*z)/3.f, metricH=72*z;
     auto metric=[&](int i,const char* label,const char* val,Color color){
         float x=px+18*z+i*(metricW+13*z);
         DrawRectangleRounded({x,metricY,metricW,metricH},.16f,5,card);
@@ -4690,6 +4991,19 @@ int main(int argc, char** argv) {
         BuildRoads(); BuildFuelStations(); BuildNavGraph();
         for(const auto& st:g_stations)if(!st.valid)return 8;
         if (nodes.size()<10 || edges.empty() || g_navGraph.size()!=nodes.size()) return 1;
+        g_roadworks.reset(edges.size());
+        int repair=-1;for(int i=0;i<(int)edges.size();++i)if(RoadworkEligible(i)){repair=i;break;}
+        if(repair<0)return 21;
+        const Edge& e=edges[repair];
+        g_mayor=true;
+        float old=g_cityGov.treasury;
+        if(!ApplyRoadwork(repair,0)||g_cityGov.treasury>=old||!EdgeBlocked(repair))return 22;
+        auto detour=city::shortestRoute(g_navGraph,e.a,e.b);
+        if(detour.nodes.size()<3||!ApplyRoadwork(repair,1))return 23;
+        float progress=g_roadworks.sites[repair].progress;g_roadworks.tick(repair,e.len,900.f);
+        if(g_roadworks.sites[repair].progress!=progress||!ApplyRoadwork(repair,2))return 24;
+        g_roadworks.tick(repair,e.len,900.f);
+        if(!ApplyRoadwork(repair,3)||EdgeBlocked(repair))return 25;
         auto route=city::shortestRoute(g_navGraph,NearestNode(M2W(250,207)),NearestNode(M2W(470,368)));
         return route.nodes.empty() || route.length<=0 ? 2 : 0;
     }
@@ -4747,6 +5061,57 @@ int main(int argc, char** argv) {
         if(screenshots){
             BeginDrawing();ClearBackground(BLACK);DrawMayorPanel();rlDrawRenderBatchActive();TakeScreenshot("gta-mayor.png");EndDrawing();
         }
+        int road=-1;for(int i=0;i<(int)edges.size();++i)if(RoadworkEligible(i)){road=i;break;}
+        if(road<0||!ApplyRoadwork(road,0)){CloseWindow();return 26;}
+        if(!ApplyRoadwork(road,1)||!RoadRepairBlocked(road)||!ApplyRoadwork(road,2)){CloseWindow();return 27;}
+        g_roadworkSelected=road;
+        if(screenshots){
+            g_roadworksPanel=true;
+            BeginDrawing();ClearBackground(BLACK);DrawMayorPanel();rlDrawRenderBatchActive();TakeScreenshot("gta-roadworks.png");EndDrawing();
+            const auto& e=edges[road];pl.p=nodes[e.a].p+e.d*7.f+RightOf(e.d)*(e.hw+2.f);pl.yaw=atan2f(e.d.x,e.d.y);
+            g_camYaw=pl.yaw;g_camPitch=.23f;g_skipMouse=3;UpdateCamera(0);
+            g_weather=0;g_rainMix=0;g_weatherMix=0;
+            BeginDrawing();ClearBackground(BLACK);GfxFrame();DrawSky();rlDisableBackfaceCulling();BeginMode3D(g_cam);
+            if(g_shaderOn)BeginShaderMode(g_shader);
+            DrawWorld(false);
+            if(g_shaderOn)EndShaderMode();
+            EndMode3D();rlEnableBackfaceCulling();DrawHUD();rlDrawRenderBatchActive();TakeScreenshot("gta-roadworks-street.png");EndDrawing();
+            g_roadworksPanel=false;
+        }
+        g_roadworks.tick(road,edges[road].len,900.f);
+        if(!ApplyRoadwork(road,3)||RoadRepairBlocked(road)){CloseWindow();return 28;}
+        // Repeatable municipal-services scenarios in the existing game engine.
+        const auto serviceGov=g_cityGov;
+        const auto serviceState=g_cityServices;
+        const auto serviceCars=cars;
+        const auto servicePeds=peds;
+        const auto serviceBuildings=blds;
+        const auto serviceOfficers=g_off;
+        const auto serviceEdges=g_edgeCnt;
+        const auto serviceEvents=g_evts;
+        if(!g_cityServices.incident(0)||!g_cityServices.incident(2)){CloseWindow();return 31;}
+        g_cityServices.setTeamFunding(1,2);
+        g_cityServices.setTeamFunding(2,2);
+        for(int type=6;type<=8;++type) {
+            if(!Dispatch(type,MON,0,-1)||g_cityServices.teams[type-6].calls!=1){CloseWindow();return 32;}
+        }
+        g_cityServices.pressure=72.f;g_cityServices.openProtest();
+        if(!g_cityServices.protestActive||g_cityServices.outages()!=2){CloseWindow();return 33;}
+        SyncMunicipalRally(true);
+        if(g_municipalRally<0||g_evts.empty()||g_evts.back().type!=1){CloseWindow();return 35;}
+        ActivateEvent(g_evts.back());
+        if(!g_evts.back().active){CloseWindow();return 36;}
+        if(screenshots){
+            g_servicesPanel=true;
+            BeginDrawing();ClearBackground(BLACK);DrawMayorPanel();rlDrawRenderBatchActive();TakeScreenshot("gta-services.png");EndDrawing();
+        }
+        const float approvalBefore=g_cityGov.approval;
+        if(!g_cityServices.choose(city::CivicDecision::EndEvent,g_cityGov)||g_cityServices.protestActive||g_cityGov.approval>=approvalBefore||g_cityServices.civicClaims<=0){CloseWindow();return 34;}
+        ConcludeMunicipalRally();UpdateEvents(3.5f);SyncMunicipalRally(true);
+        if(g_municipalRally>=0||!g_evts.empty()){CloseWindow();return 37;}
+        g_servicesNotice="Акция завершена административно; жалобы и недовольство выросли.";
+        if(screenshots){BeginDrawing();ClearBackground(BLACK);DrawMayorPanel();rlDrawRenderBatchActive();TakeScreenshot("gta-civic-outcome.png");EndDrawing();}
+        g_servicesPanel=false;g_servicesNotice.clear();g_cityGov=serviceGov;g_cityServices=serviceState;cars=serviceCars;peds=servicePeds;blds=serviceBuildings;g_off=serviceOfficers;g_edgeCnt=serviceEdges;g_evts=serviceEvents;g_municipalRally=-1;g_municipalRallyGeneration=0;
         pl.car=0;Car& testCar=cars[0];testCar.mode=M_PLAYER;testCar.type=2;
         testCar.p=g_stations[0].p+RightOf(Fwd(g_stations[0].yaw))*12.f;Vector2 toward=Norm(g_stations[0].p-testCar.p);testCar.yaw=atan2f(toward.x,toward.y);testCar.speed=0;
         testCar.fuel=8.f;testCar.lastRefuel=-1000.f;pl.money=5000;g_camYaw=testCar.yaw;g_camPitch=.50f;g_skipMouse=3;

@@ -22,3 +22,8 @@
 # Personal radio tracks are local only; never commit them.
 radio/*
 !radio/README.txt
+
+/gta-roadworks.png
+/gta-roadworks-street.png
+/gta-services.png
+/gta-civic-outcome.png
