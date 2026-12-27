@@ -1,0 +1,21 @@
+name: Unreal port source and city-data check (no UE build)
+on:
+  push:
+    branches: [unreal-port]
+  workflow_dispatch:
+jobs:
+  portable-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Regenerate and verify original city data
+        run: |
+          python3 Unreal/Tools/export_layout.py
+          git diff --exit-code -- Unreal/Source/GTALipetsk/Private/CityLayout.generated.inl
+          python3 -m json.tool Unreal/GTA_Lipetsk.uproject >/dev/null
+      - name: Compile and run shared city simulation tests
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror Unreal/Tools/check_port.cpp -o /tmp/lipetsk-port-check
+          /tmp/lipetsk-port-check
+      - name: Clarify test scope
+        run: echo 'Unreal Editor, GPU and packaged Windows executable are NOT tested by this workflow.'

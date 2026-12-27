@@ -24,8 +24,7 @@ private:
  void TogglePanel();void NextPage();void ChangeCar();void Fuel();void GPS();
  void RadioToggle();void RadioPrevious();void RadioNext();void RadioVolumeStep();void ScanRadio();void OpenRadio(int Direction);
  UFUNCTION() void RadioEnded();
- UFUNCTION() void RadioOpened(const FString& Url);
- UFUNCTION() void RadioOpenFailed(const FString& Url);
+ float RadioOpenTimer=0.f;
  void Act(int Key);void SelectPrevious(){Act(-1);}void SelectNext(){Act(-2);}
  void Key1(){Act(1);}void Key2(){Act(2);}void Key3(){Act(3);}void Key4(){Act(4);}void Key5(){Act(5);}void Key6(){Act(6);}void Key7(){Act(7);}void Key8(){Act(8);}void Key9(){Act(9);}
 };
