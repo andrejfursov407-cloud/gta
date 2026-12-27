@@ -18,7 +18,7 @@ if(NOT raylib_FOUND)
   FetchContent_MakeAvailable(raylib)
 endif()
 
-set(SRC main.cpp)
+set(SRC main.cpp city_radio_path.cpp)
 if(WIN32)
   list(APPEND SRC resource.rc)   # иконка exe
 endif()
@@ -31,12 +31,16 @@ elseif(WIN32)
   target_link_options(GTA_Lipetsk PRIVATE -mwindows)
 endif()
 add_custom_command(TARGET GTA_Lipetsk POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/assets $<TARGET_FILE_DIR:GTA_Lipetsk>/assets)
+  COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/assets $<TARGET_FILE_DIR:GTA_Lipetsk>/assets
+  COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:GTA_Lipetsk>/radio
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/radio/README.txt $<TARGET_FILE_DIR:GTA_Lipetsk>/radio/README.txt)
 
 # A runnable distribution includes the assets, not just the executable.
 install(TARGETS GTA_Lipetsk RUNTIME DESTINATION .)
 install(DIRECTORY assets DESTINATION .)
 install(FILES README.md DESTINATION .)
+# Do not distribute personal MP3s even if the source radio folder contains them.
+install(FILES radio/README.txt DESTINATION radio)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -46,6 +50,12 @@ if(BUILD_TESTING)
   add_executable(city_audio_test tests/city_audio_test.cpp)
   target_link_libraries(city_audio_test PRIVATE raylib)
   add_test(NAME city_audio_mixer COMMAND city_audio_test)
+  add_executable(city_radio_test tests/city_radio_test.cpp city_radio_path.cpp)
+  target_link_libraries(city_radio_test PRIVATE raylib)
+  if(MSVC)
+    target_compile_options(city_radio_test PRIVATE /utf-8)
+  endif()
+  add_test(NAME city_radio_playlist COMMAND city_radio_test)
   add_executable(city_economy_test tests/city_economy_test.cpp)
   add_test(NAME city_economy COMMAND city_economy_test)
 endif()

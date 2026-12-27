@@ -47,7 +47,7 @@ jobs:
       - name: Verify packaged resources
         shell: pwsh
         run: |
-          $required = @("GTA_Lipetsk.exe", "assets/map.png", "assets/menu.png", "assets/font.ttf", "assets/loading.png")
+          $required = @("GTA_Lipetsk.exe", "assets/map.png", "assets/menu.png", "assets/font.ttf", "assets/loading.png", "radio/README.txt")
           foreach ($item in $required) {
             if (!(Test-Path "package/$item")) { throw "Missing $item" }
           }

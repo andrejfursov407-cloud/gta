@@ -19,6 +19,7 @@
 #include <limits>
 #include "city_tools.hpp"
 #include "city_audio.hpp"
+#include "city_radio.hpp"
 #include "city_economy.hpp"
 
 // ----------------------------------------------------------------------------
@@ -503,6 +504,7 @@ static Font g_font;
 
 static city::Settings g_settings;
 static city::audio::CityAudio g_audio;
+static city::radio::Radio g_radio;
 static int g_quality = 1;    // low / balanced / high
 static int g_weather = 0;    // clear / overcast / rain (visual only)
 static float g_weatherMix = 0.f, g_rainMix = 0.f;
@@ -601,8 +603,8 @@ static void BevelPart(float x,float y,float z,float w,float h,float d,Color colo
     };
     float shoulder=hy-std::min(h*0.20f,b*0.50f);
     rlBegin(RL_QUADS); rlColor4ub(color.r,color.g,color.b,color.a);
-    for(int i=0;i<8;i++){pt(i,-hy,1.f);pt(i+1,-hy,1.f);pt(i+1,shoulder,1.f);pt(i,shoulder,1.f);}
-    for(int i=0;i<8;i++){pt(i,shoulder,1.f);pt(i+1,shoulder,1.f);pt(i+1,hy,.91f);pt(i,hy,.91f);}
+    for(int i=0;i<8;i++){pt(i,-hy,1.f);pt(i,shoulder,1.f);pt(i+1,shoulder,1.f);pt(i+1,-hy,1.f);}
+    for(int i=0;i<8;i++){pt(i,shoulder,1.f);pt(i,hy,.91f);pt(i+1,hy,.91f);pt(i+1,shoulder,1.f);}
     rlEnd(); rlBegin(RL_TRIANGLES); rlColor4ub(color.r,color.g,color.b,color.a);
     for(int i=0;i<8;i++){rlVertex3f(x,y+hy,z);pt(i+1,hy,.91f);pt(i,hy,.91f);}
     rlEnd();
@@ -628,7 +630,13 @@ static void DrawBuilding(const Building& b, float dist) {
     float period = (b.kind==2 ? 5.f : 6.f);
     float uw = b.w / period, ud = b.d / period, v = h / 6.f;
     Texture2D facade = g_facade;
-    if(g_quality>0 && !g_shadowPass) { if(b.kind==2 && g_facadeBrick.id) facade=g_facadeBrick; else if(b.kind==3 && g_facadeOffice.id) facade=g_facadeOffice; }
+    if(g_quality>0 && !g_shadowPass) {
+        float variation=hash01((int)(b.c.x*13+b.c.y*7));
+        if((b.kind==2 || (b.kind<2 && variation>.60f)) && g_facadeBrick.id) {
+            facade=g_facadeBrick;
+            if(b.kind<2) col=Mix(col,C(160,102,72),.68f);
+        } else if(b.kind==3 && g_facadeOffice.id) facade=g_facadeOffice;
+    }
     rlSetTexture(facade.id);
     rlBegin(RL_QUADS);
     auto Side = [&](float s, float x0, float z0, float x1, float z1, float u) {
@@ -673,6 +681,29 @@ static void DrawBuilding(const Building& b, float dist) {
                 Part(-x-.08f,floor-.13f,0,.15f,.18f,b.d,trim);
             }
         }
+        if (b.kind<3 && dist<48.f && g_quality==2) {
+            // Concrete shopfront bays, weathered lintels and rainwater pipes.
+            Color plinth=Mix(stone,C(80,77,69),.5f);
+            Color frame=Mt(C(72,73,64),MT_METAL);
+            for (float xx=-x+2.4f; xx<x-1.6f; xx+=4.5f) {
+                if (b.kind==2) {
+                    Part(xx,1.58f,z+.14f,3.8f,2.4f,.13f,plinth);
+                    Part(xx,1.65f,z+.23f,3.44f,2.0f,.07f,Mt(C(35,42,42),MT_GLASS));
+                    Part(xx,1.65f,z+.28f,.07f,2.06f,.08f,frame);
+                    Part(xx,2.7f,z+.31f,3.72f,.24f,.27f,trim);
+                } else {
+                    Part(xx,1.52f,z+.11f,3.15f,.12f,.29f,trim);
+                    // Ornamental metal grille under the ground-floor window.
+                    Part(xx,1.19f,z+.23f,1.45f,.65f,.04f,plinth);
+                    for(int i=-5;i<=5;i++)
+                        Part(xx+i*.12f,1.19f,z+.27f,.025f,.62f,.04f,frame);
+                }
+            }
+            Part(-x+.19f,h*.5f,z+.12f,.11f,h,.12f,frame);
+            Part(x-.19f,h*.5f,-z-.12f,.11f,h,.12f,frame);
+            for(float q=3.f;q<h;q+=3.f)
+                Part(-x+.19f,q,z+.16f,.18f,.12f,.18f,trim);
+        }
         if(b.kind<=2) {
             Color door=Mt(C(59,73,82),MT_GLASS);
             Part(0,1.15f,z+.09f,1.95f,2.3f,.14f,stone);
@@ -713,8 +744,16 @@ static void DrawHuman(Vector3 pos, float yaw, float anim, float lie, float punch
     }
     Color coat=hasJacket?jacket:shirt;
     if(smooth) {
-        BevelPart(0,1.17f,0,.46f,.58f,.30f,coat,.055f);
-        Ellipsoid(0,1.37f,0,.52f,.22f,.28f,coat);
+        Ellipsoid(0,1.17f,0,.46f,.61f,.31f,coat,7,12);
+        Ellipsoid(0,1.32f,0,.49f,.31f,.30f,coat,7,12);
+        // Jacket hem, back yoke seam, collar and softly shaded waist.
+        Color seam=Mix(coat,C(36,32,28),.25f);
+        Ellipsoid(0,.96f,0,.43f,.15f,.29f,seam);
+        if(hasJacket) {
+            Part(0,1.29f,-.155f,.27f,.014f,.012f,seam);
+            Part(0,1.12f,-.147f,.012f,.28f,.011f,seam);
+            Ellipsoid(0,1.46f,0,.21f,.12f,.22f,seam);
+        }
         if(hasJacket) {
             Part(0,1.25f,.148f,.13f,.41f,.022f,shirt);
             Part(-.079f,1.25f,.161f,.018f,.37f,.012f, Mix(jacket,C(190,190,184),.25f));
@@ -833,6 +872,20 @@ static void DrawCar(const Car& c, float dist, double t) {
         for(int side=-1;side<=1;side+=2) {
             Part(side*(W*.46f+.06f),by+H*.65f,L*.16f,.19f,.14f,.26f,paint);
             Part(side*(W*.46f+.11f),by+H*.65f,L*.16f-.125f,.12f,.08f,.019f,glass);
+        }
+    }
+    if (g_quality>0 && !g_shadowPass && det && dist<45.f && !van && !tow) {
+        float bodyY=by+H*.40f;
+        Color seam=Mix(c.col,C(35,33,31),.65f), rubber=C(28,27,25);
+        Part(0,bodyY+.012f,L*.37f,W*.78f,.013f,.02f,seam); // bonnet shutline
+        Part(0,bodyY+.012f,-L*.38f,W*.78f,.013f,.02f,seam);
+        Part(0,by+H*.23f,-L*.5f-.049f,W*.47f,.055f,.025f,chrome);
+        for(int side:{-1,1}) {
+            float x=side*(W*.5f+.009f);
+            Part(x,by+H*.31f,-L*.14f,.014f,.045f,L*.21f,rubber);
+            Part(x,by+H*.35f,L*.055f,.026f,.045f,.17f,chrome);
+            Part(x,by+H*.35f,-L*.24f,.026f,.045f,.17f,chrome);
+            Part(side*W*.39f,by+.14f,-L*.51f,.12f,.075f,.13f,C(66,63,59));
         }
     }
     float ly = by + (van ? H * 0.2f : H * 0.2f);
@@ -1789,7 +1842,7 @@ enum { DF_LICENSE = 1, DF_INSUR = 2, DF_STOLEN = 4, DF_DRUNK = 8, DF_WANTED = 16
 static const char* SURNAMES[] = {"Иванов", "Петров", "Сидоров", "Кузнецов", "Попов", "Соколов", "Лебедев", "Козлов", "Новиков", "Морозов", "Волков", "Орлов"};
 
 static void LookFor(Color& shirt, Color& pants, Color& jacket) {      // форма игрока на смене
-    shirt = C(120, 120, 126); pants = C(44, 58, 94); jacket = C(28, 28, 30);
+    shirt = C(120, 120, 126); pants = C(57, 57, 51); jacket = C(96, 70, 50);
     if (!g_duty) return;
     if (g_job == JOB_AMB) { jacket = C(232, 96, 44); shirt = C(240, 240, 240); pants = C(40, 50, 70); }
     else if (g_job == JOB_FIRE) { jacket = C(196, 168, 46); shirt = C(200, 170, 50); pants = C(46, 46, 52); }
@@ -2581,13 +2634,13 @@ static void UpdateCamera(float dt) {
         g_cam2 = Vector2{pos.x, pos.z}; g_camF = Norm(Vector2{tg.x - pos.x, tg.z - pos.z});
         return;
     }
-    float dist = 5.2f; Vector3 tg;
+    float dist = g_quality > 0 ? 4.1f : 5.2f; Vector3 tg;
     if (inCar) {
         const Car& c = cars[pl.car];
         if (fabsf(md.x) + fabsf(md.y) < 0.5f) g_idleT += dt; else g_idleT = 0;
         if (g_idleT > 0.6f && c.speed > 1.5f) g_camYaw += WrapPi(c.yaw - g_camYaw) * Cl(2.6f * dt, 0.f, 1.f);
         dist = 8.6f + fabsf(c.speed) * 0.06f; tg = Vector3{c.p.x, 1.6f, c.p.y};
-    } else tg = Vector3{pl.p.x, pl.y + 1.45f, pl.p.y};
+    } else tg = Vector3{pl.p.x, pl.y + (g_quality > 0 ? 1.12f : 1.45f), pl.p.y};
     Vector2 f = Fwd(g_camYaw);
     float hd = dist * cosf(g_camPitch), vd = dist * sinf(g_camPitch);
     Vector3 pos{tg.x - f.x * hd, tg.y + vd, tg.z - f.y * hd};
@@ -2599,7 +2652,7 @@ static void UpdateCamera(float dt) {
         pos.x = Lp(tg.x, pos.x, 0.75f); pos.y = Lp(tg.y, pos.y, 0.75f); pos.z = Lp(tg.z, pos.z, 0.75f);
     }
     pos.y = std::max(pos.y, 0.35f);
-    g_cam.position = pos; g_cam.target = tg; g_cam.up = Vector3{0, 1, 0}; g_cam.fovy = 65.f; g_cam.projection = CAMERA_PERSPECTIVE;
+    g_cam.position = pos; g_cam.target = tg; g_cam.up = Vector3{0, 1, 0}; g_cam.fovy = g_quality > 0 && !inCar ? 59.f : 65.f; g_cam.projection = CAMERA_PERSPECTIVE;
     g_cam2 = Vector2{pos.x, pos.z}; g_camF = Norm(Vector2{tg.x - pos.x, tg.z - pos.z});
 }
 
@@ -2841,10 +2894,73 @@ static void DrawFuelStation(const StationPlace& station,int index,float distance
     Part(0,3.08f,-8.72f,14,.34f,.09f,Mt(trim,MT_EMIS));
     Part(13.2f,3.6f,7.f,.28f,7.2f,.28f,Mt(C(92,107,117),MT_METAL));
     Part(13.2f,6.1f,7.f,3.5f,1.7f,.8f,Mt(trim,MT_PAINT));
+    if(g_quality>0 && !g_shadowPass && distance<115.f) {
+        Color dark=Mt(C(50,53,51),MT_METAL);
+        // Ribbed canopy underside, window divisions, hose loop, kerb protectors.
+        for(int k=-4;k<=4;k++)Part(k*2.15f,4.27f,0,.12f,.09f,16.3f,dark);
+        for(int k=-3;k<=3;k++)Part(k*1.35f,2.f,-8.69f,.10f,1.48f,.10f,dark);
+        Part(0,1.1f,-8.66f,1.6f,2.12f,.10f,Mt(C(44,55,57),MT_GLASS));
+        for(int n=-1;n<=1;n++) {
+            float x=n*6.f;
+            for(int side:{-1,1})
+                Part(x+side*1.0f,.68f,1.8f,.17f,1.0f,.17f,Mt(C(206,179,73),MT_PAINT));
+            for(int k=0;k<6;k++)
+                Part(x,1.50f+(k%2)*.10f,.764f,.09f,.055f,.012f,Mt(C(151,192,161),MT_EMIS));
+            Color hose=C(38,35,32);
+            DrawCylinderEx({x+.5f,1.6f,-.16f},{x+.78f,.68f,-.18f},.036f,.036f,5,hose);
+            DrawCylinderEx({x+.78f,.68f,-.18f},{x+.58f,.24f,-.18f},.036f,.036f,5,hose);
+            DrawCylinderEx({x+.58f,.24f,-.18f},{x+.50f,.85f,.12f},.036f,.036f,5,hose);
+        }
+    }
     if(g_night>.35f&&!g_shadowPass){
         for(int x:{-1,1})Part(x*5.f,4.24f,0,1.8f,.08f,5.f,Mt(C(255,244,208),MT_EMIS));
     }
     rlPopMatrix();
+}
+// Decorative urban infrastructure. Anchored to existing road edges, never changes
+// navigation, collisions, traffic or station stock. Segments remain above vehicles.
+static void DrawStreetDetail(const Edge& e, Vector2 cam, bool shadow) {
+    if(g_quality==0 || e.cls>2 || e.len<32.f) return;
+    Vector2 a=nodes[e.a].p, r=RightOf(e.d);
+    const float yaw=atan2f(e.d.x,e.d.y), range=g_quality==2?140.f:85.f;
+    float along=Cl(Dot(cam-a,e.d),0.f,e.len);
+    if(Dist(cam,a+e.d*along)>range) return;
+    int count=std::max(1,(int)ceilf((e.len-20.f)/42.f));
+    float stride=(e.len-20.f)/count;
+    // Keep poles off the carriageway and away from intersections.
+    for(int k=0;k<=count;k++) {
+        float u=10.f+stride*k;
+        Vector2 q=a+e.d*u+r*(e.hw+2.9f);
+        if(Dist(q,cam)>range)continue;
+        DrawCylinder({q.x,.10f,q.y},.085f,.13f,8.2f,6,Mt(C(92,88,77),MT_METAL));
+        BoxW(q.x,.22f,q.y,yaw,.38f,.44f,.38f,Mt(C(143,135,118),MT_WALK));
+        BoxW(q.x,8.0f,q.y,yaw,.92f,.12f,.15f,Mt(C(89,84,75),MT_METAL));
+        if(k==count)continue;
+        for(int wire=-1;wire<=1;wire+=2) {
+            Vector2 start=q+r*(wire*.32f);
+            Color cable=Mt(C(36,35,32),MT_METAL);
+            const int segments=g_quality==2?6:3;
+            Vector3 prev{start.x,8.1f,start.y};
+            for(int j=1;j<=segments;j++) {
+                float t=j/(float)segments;
+                Vector2 v=start+e.d*(stride*t);
+                Vector3 next{v.x,8.1f-.62f*4.f*t*(1.f-t),v.y};
+                if(g_quality==2) DrawCylinderEx(prev,next,.026f,.026f,4,cable);
+                else DrawLine3D(prev,next,C(36,35,32));
+                prev=next;
+            }
+        }
+        if(!shadow && g_quality==2 && Dist(q,cam)<62.f) {
+            Vector2 drain=a+e.d*u+r*(e.hw-.28f);
+            BoxW(drain.x,.11f,drain.y,yaw,.46f,.014f,.68f,C(41,40,37));
+            for(int j=-4;j<=4;j++) {
+                Vector2 v=drain+e.d*(j*.073f);
+                BoxW(v.x,.12f,v.y,yaw,.41f,.012f,.027f,Mt(C(108,105,95),MT_METAL));
+            }
+            Vector2 q2=q+e.d*2.f;
+            BoxW(q2.x,.043f,q2.y,yaw,.6f,.012f,.6f,Mt(C(100,96,86),MT_WALK));
+        }
+    }
 }
 static void DrawWorld(bool shadow) {
     double t = GetTime();
@@ -2853,14 +2969,14 @@ static void DrawWorld(bool shadow) {
     auto LIM = [&](float v) { return shadow ? std::min(v, 125.f) : v * DetailScale(); };
     const float roadRange = 420.f * DetailScale();
     if (!shadow) {
-        GroundSurface(0,-.05f,0,0,3200,.1f,2800,Mt(C(135,154,103),MT_GRASS),g_texGrass,5.f);
+        GroundSurface(0,-.05f,0,0,3200,.1f,2800,Mt(C(124,133,91),MT_GRASS),g_texGrass,5.f);
         { Vector2 a = M2W(55, 35), b = M2W(232, 128);
-          GroundSurface((a.x+b.x)*.5f,.015f,(a.y+b.y)*.5f,0,b.x-a.x,.03f,b.y-a.y,Mt(C(104,160,84),MT_GRASS),g_texGrass,5.f); }
+          GroundSurface((a.x+b.x)*.5f,.015f,(a.y+b.y)*.5f,0,b.x-a.x,.03f,b.y-a.y,Mt(C(112,139,92),MT_GRASS),g_texGrass,5.f); }
         Color fence = Mt(C(170, 170, 172), MT_WALK);
         BoxW(0, 1.5f, -BZ - 6, 0, 2 * BX + 40, 3, 1, fence); BoxW(0, 1.5f, BZ + 6, 0, 2 * BX + 40, 3, 1, fence);
         BoxW(-BX - 6, 1.5f, 0, 0, 1, 3, 2 * BZ + 40, fence); BoxW(BX + 6, 1.5f, 0, 0, 1, 3, 2 * BZ + 40, fence);
-        Color walk = Mt(Mix(C(150, 150, 146), C(102, 110, 117), g_rainMix), MT_WALK),
-              asph = Mt(Mix(C(74, 76, 82), C(42, 51, 61), g_rainMix), MT_ASPH);
+        Color walk = Mt(Mix(C(174, 166, 147), C(106, 110, 113), g_rainMix), MT_WALK),
+              asph = Mt(Mix(C(111, 106, 98), C(47, 53, 56), g_rainMix), MT_ASPH);
         for (const Edge& e : edges) {
             Vector2 m = (nodes[e.a].p + nodes[e.b].p) * 0.5f;
             if (Dist(m, cam) > roadRange + e.len * 0.5f) continue;
@@ -2918,6 +3034,7 @@ static void DrawWorld(bool shadow) {
             } else BoxW(d.p.x, 0.105f, d.p.y, d.yaw, 0.2f, 0.012f, d.len, C(226, 226, 220));
         }
     }
+    if(g_quality>0) for(const Edge& e:edges) DrawStreetDetail(e,cam,shadow);
     // фонари
     for (const Pole& p : poles) {
         if (Dist(p.p, cam) > LIM(170.f) || !Visible(p.p, 4)) continue;
@@ -3064,7 +3181,7 @@ void main() {
   float sh = 1.0;
   if (shadowOn > 0.5 && ndl > 0.0) sh = shadowAt(fragPos, N, ndl);
   vec3 hemi = mix(ambGnd, ambSky, N.y * 0.5 + 0.5);
-  float ao = (N.y < 0.6) ? mix(0.60, 1.0, smoothstep(0.0, 4.0, fragPos.y)) : 1.0;
+  float ao = (N.y < 0.6) ? mix(0.42, 1.0, smoothstep(0.0, 3.8, fragPos.y)) : 1.0;
   float n1 = vnoise(fragPos.xz * 0.9), n2 = vnoise(fragPos.xz * 5.0);
   if (code == 7) { alb *= (0.84 + 0.24 * n2) * (0.94 + 0.12 * n1); }
   else if (code == 6) { alb *= (0.90 + 0.15 * n2); }
@@ -3076,14 +3193,14 @@ void main() {
     vec3 cell = floor(fragPos / 3.0);
     float lit = step(0.42, hash21(cell.xz * 1.37 + vec2(cell.y * 7.1, 0.0)));
     vec3 refl = ambSky * 1.4 + sunCol * pow(max(dot(reflect(-V, N), sunDir), 0.0), 30.0) * sh;
-    vec3 dayc = mix(col, refl * 0.9 + alb * 0.15, 0.5);
+    vec3 dayc = mix(col, refl * 0.48 + alb * 0.15, 0.35);
     vec3 nightc = mix(alb * 0.10, vec3(1.0, 0.78, 0.42) * 0.9, lit);
     col = mix(col, mix(dayc, nightc, night), wmask);
   }
   if (code == 1) { col = alb * (1.0 + 2.2 * night); }
   else if (code == 2 || code == 3 || code == 10) {
     vec3 H = normalize(sunDir + V);
-    float sp = pow(max(dot(N, H), 0.0), code == 2 ? 120.0 : (code == 10 ? 70.0 : 50.0));
+    float sp = pow(max(dot(N, H), 0.0), code == 2 ? 75.0 : (code == 10 ? 60.0 : 38.0));
     float k = (code == 2) ? 1.0 : ((code == 10) ? 0.9 : 0.5);
     col += sunCol * sp * sh * k;
     float fr = pow(1.0 - max(dot(N, V), 0.0), 3.0);
@@ -3092,7 +3209,10 @@ void main() {
   float dist = length(viewPos - fragPos);
   float f = 1.0 - exp(-pow(dist * fogDen, 2.0));
   col = mix(col, pow(fogCol, vec3(2.2)), clamp(f, 0.0, 1.0));
-  col *= 0.78;
+  // Warm filmic grade without flattening shadow colors.
+  col *= vec3(0.94, 0.86, 0.72);
+  float luminance = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  col = mix(vec3(luminance), col, 0.86 + night * 0.14);
   col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
   col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
   finalColor = vec4(col, 1.0);
@@ -3108,7 +3228,7 @@ static int L_sunDir = -1, L_sunCol = -1, L_ambSky = -1, L_ambGnd = -1, L_view = 
 static float A_sun[3] = {0.3f, 0.9f, 0.3f}, A_sunCol[3], A_ambSky[3], A_ambGnd[3], A_fog[3], A_fogDen = 0.0022f;
 static Vector3 A_sunRaw{0.3f, 0.9f, 0.3f};
 static Color A_skyTop{86, 140, 214, 255}, A_skyHor{206, 219, 236, 255};
-static float ClockMin() { float m = 13.f * 60.f + 20.f + g_time / 6.f + g_clockOff; return fmodf(m, 1440.f); }
+static float ClockMin() { float m = 16.f * 60.f + 20.f + g_time / 6.f + g_clockOff; return fmodf(m, 1440.f); }
 static void ClockStr(char* b, size_t n) { int m = (int)ClockMin(); snprintf(b, n, "%02d:%02d", m / 60, m % 60); }
 static float Sm(float a, float b, float x) { float t = Cl((x - a) / (b - a), 0.f, 1.f); return t * t * (3.f - 2.f * t); }
 static Vector3 V3Lerp(Vector3 a, Vector3 b, float t) { return Vector3{Lp(a.x, b.x, t), Lp(a.y, b.y, t), Lp(a.z, b.z, t)}; }
@@ -3120,17 +3240,17 @@ static void UpdateAtmosphere() {
     float day = Sm(-0.06f, 0.25f, S.y), warm = (1.f - Sm(0.05f, 0.5f, S.y)) * day;
     g_night = 1.f - Sm(-0.14f, 0.12f, S.y);
     Vector3 L = S.y > 0.0f ? S : Vector3{-S.x, -S.y, -S.z};            // источник света: солнце или луна
-    L.y = std::max(L.y, 0.28f); L = Norm3(L);
+    L.y = std::max(L.y, 0.20f); L = Norm3(L);
     A_sun[0] = L.x; A_sun[1] = L.y; A_sun[2] = L.z;
-    Vector3 sunNoon{1.0f, 0.93f, 0.82f}, sunLow{1.0f, 0.52f, 0.25f}, moon{0.16f, 0.22f, 0.38f};
-    Vector3 sc = V3Lerp(sunNoon, sunLow, warm); float si = day * 1.75f;
+    Vector3 sunNoon{1.0f, 0.86f, 0.66f}, sunLow{1.0f, 0.60f, 0.31f}, moon{0.16f, 0.22f, 0.38f};
+    Vector3 sc = V3Lerp(sunNoon, sunLow, warm); float si = day * 2.15f;
     A_sunCol[0] = sc.x * si + moon.x * g_night; A_sunCol[1] = sc.y * si + moon.y * g_night; A_sunCol[2] = sc.z * si + moon.z * g_night;
-    Vector3 skyDay{0.26f, 0.36f, 0.56f}, skyDusk{0.28f, 0.22f, 0.32f}, skyNight{0.045f, 0.065f, 0.15f};
+    Vector3 skyDay{0.36f, 0.40f, 0.45f}, skyDusk{0.32f, 0.29f, 0.30f}, skyNight{0.045f, 0.065f, 0.15f};
     Vector3 as = V3Lerp(V3Lerp(skyNight, skyDusk, Sm(-0.2f, 0.0f, S.y)), skyDay, Sm(0.0f, 0.4f, S.y));
     A_ambSky[0] = as.x; A_ambSky[1] = as.y; A_ambSky[2] = as.z;
     A_ambGnd[0] = as.x * 0.45f + 0.02f; A_ambGnd[1] = as.y * 0.42f + 0.02f; A_ambGnd[2] = as.z * 0.38f + 0.015f;
     // цвета неба (sRGB 0..255)
-    Vector3 topD{80, 136, 214}, horD{196, 214, 236}, topK{58, 52, 108}, horK{250, 150, 90}, topN{5, 8, 26}, horN{22, 28, 52};
+    Vector3 topD{115, 158, 191}, horD{235, 219, 185}, topK{58, 52, 108}, horK{248, 192, 132}, topN{5, 8, 26}, horN{22, 28, 52};
     Vector3 top = V3Lerp(V3Lerp(topN, topK, Sm(-0.25f, -0.02f, S.y)), topD, Sm(0.0f, 0.45f, S.y));
     Vector3 hor = V3Lerp(V3Lerp(horN, horK, Sm(-0.25f, -0.02f, S.y)), horD, Sm(0.02f, 0.5f, S.y));
     A_skyTop = C((int)top.x, (int)top.y, (int)top.z); A_skyHor = C((int)hor.x, (int)hor.y, (int)hor.z);
@@ -3140,7 +3260,7 @@ static void UpdateAtmosphere() {
     A_skyHor = Mix(A_skyHor, Mix(overcast, C(177, 187, 200), .45f), g_weatherMix * .85f);
     A_fog[0] = A_skyHor.r / 255.f; A_fog[1] = A_skyHor.g / 255.f; A_fog[2] = A_skyHor.b / 255.f;
     for (int i = 0; i < 3; ++i) A_sunCol[i] *= 1.f - g_weatherMix * .55f;
-    A_fogDen = Lp(0.0020f, 0.0030f, g_night) + .0021f * g_rainMix;
+    A_fogDen = Lp(0.00265f, 0.0030f, g_night) + .0021f * g_rainMix;
 }
 static bool InitGraphics() {
     g_shader = LoadShaderFromMemory(GFX_VS, GFX_FS);
@@ -3507,7 +3627,7 @@ static void DrawHUD() {
         TxtC(b2,W*.5f,H-27,19,C(104,224,190));
     }
     if (g_help) {
-        const char* L[] = {"WASD — ходьба / руль", "Мышь — камера", "Shift — бег / ускорение", "Пробел — прыжок / ручник", "ЛКМ — огонь / удар", "Колесо мыши, 1-0 — оружие", "F — сесть / выйти", "P — телефон (звонки, SMS, камера)", "B — взятка полицейскому рядом", "M — GPS, J — доставка", "Y — погода, G — графика", "L — мэрия, U — заправка", "F7/F8 — звук", "Esc — меню, F11 — экран"};
+        const char* L[] = {"WASD — ходьба / руль", "Мышь — камера", "Shift — бег / ускорение", "Пробел — прыжок / ручник", "ЛКМ — огонь / удар", "Колесо мыши, 1-0 — оружие", "F — сесть / выйти", "P — телефон (звонки, SMS, камера)", "B — взятка полицейскому рядом", "M — GPS, J — доставка", "Y — погода, G — графика", "L — мэрия, U — заправка", "F4/F5/F6 — радио (вкл., назад, далее)", "F7/F8 — звук, F9 — громкость радио", "Esc — меню, F11 — экран"};
         for (int i = 0; i < (int)(sizeof(L)/sizeof(L[0])); i++) Txt(L[i], 24, 20.f + i * 26.f, 20, C(255, 255, 255, 210));
     }
     DrawJobHud();
@@ -4273,8 +4393,8 @@ static void DrawControls() {
     const char* L[] = {"W A S D  —  ходьба  /  газ, тормоз, руль", "Мышь  —  камера,   Shift  —  бег / ускорение авто,   Пробел  —  прыжок / ручник", "ЛКМ  —  огонь / удар,   колесо мыши или 1-0  —  выбор оружия (12 видов)", "F — сесть/выйти,  M — GPS (ЛКМ метка, ПКМ убрать),  H — подсказки",
                        "P  —  телефон: звонки 101 / 102 / 103 / 112, SMS жителям, интернет, камера, видео, селфи, галерея", "B  —  дать взятку полицейскому рядом;   Контакты  —  «Капитан Петров» (откупиться / заказать преследование)",
                        "G  —  качество графики,   T  —  перемотать час,   E  —  проверка документов (на смене ДПС/ППС)", "Камеры «Безопасный город» и свидетели сообщают о ваших преступлениях в полицию.", "3 звезды — SMS «Жёлтый уровень», 6 звёзд — «Красный уровень»: в небе появляются БПЛА.",
-                       "Скорая, пожарная и МЧС выезжают на происшествия, их можно вызвать с телефона.", "J — доставка, Y — погода, L — мэрия, U — АЗС", "F7/F8 — громкость, Esc — меню, F11 — окно / полный экран"};
-    for (int i = 0; i < (int)(sizeof(L)/sizeof(L[0])); i++) TxtC(Ell(L[i],W-40.f,20).c_str(), W*.5f,H*.21f + i*std::min(38.f,H*.054f),20,WHITE);
+                       "Скорая, пожарная и МЧС выезжают на происшествия, их можно вызвать с телефона.", "J — доставка, Y — погода, L — мэрия, U — АЗС", "F4/F5/F6 — радио, F9 — громкость радио", "F7/F8 — громкость, Esc — меню, F11 — окно / полный экран"};
+    for (int i = 0; i < (int)(sizeof(L)/sizeof(L[0])); i++) TxtC(Ell(L[i],W-40.f,20).c_str(), W*.5f,H*.20f + i*std::min(38.f,H*.048f),20,WHITE);
     TxtC("Enter / Esc — назад", W * 0.5f, H - 70.f, 22, C(255, 200, 30));
 }
 
@@ -4323,18 +4443,19 @@ static Image MakeGroundTexture(int kind) {
         int c1;
         if(kind==0) {
             // Asphalt: fine grey road aggregate and gentle patchiness.
-            c1=(int)Cl(180+grain*43+coarse*22+broad*10,0.f,255.f);
-            if(grain<.09f) c1-=18;
+            c1=(int)Cl(151+grain*67+coarse*25+broad*18,0.f,252.f);
+            if(grain<.14f) c1-=30;
+            if(grain>.965f) c1=std::min(c1+36,252);
             ImageDrawPixel(&im,x,y,C(c1,c1,c1+3));
         } else if(kind==1) {
             // Paving: four slabs, mortar seams and softly bevelled edges.
             int tx=x%128,ty=y%128;
             float slab=hash01((x/128)*331+(y/128)*739+758);
-            c1=(int)(216+slab*22+grain*10-coarse*10);
-            if(tx<3||ty<3) c1=178;
-            else if(tx<6||ty<6) c1-=19;
+            c1=(int)(192+slab*26+grain*22-coarse*26+broad*10);
+            if(tx<3||ty<3) c1=137;
+            else if(tx<6||ty<6) c1-=29;
             else if(tx>123||ty>123) c1+=9;
-            c1=(int)Cl((float)c1,1.f,255.f);
+            c1=(int)Cl((float)c1,6.f,255.f);
             ImageDrawPixel(&im,x,y,C(c1,c1-2,c1-5));
         } else {
             // Grass: color-neutral speckling and mottled, layered density.
@@ -4349,11 +4470,23 @@ static Image MakeFacade(int kind) {
     // Material grain, subtle aging and large concrete/brick panel seams.
     for(int y=0;y<256;y++) for(int x=0;x<256;x++) {
         float q=hash01(4591+x*397+y*733), n=MaterialNoise(x,y,32,5721);
-        int c=(int)(225+q*12+n*12);
+        float stain=MaterialNoise(x,y,64,9381);
+        float fine=MaterialNoise(x,y,8,1051);
+        int c=(int)(199+q*15+n*27+stain*15);
+        // Vertical damp/weathering streaks, fine pitting, slightly darkened foot of each floor.
+        float run=MaterialNoise(x,(y/5)*5,16,317);
+        if(run<.24f)c-=(int)((.24f-run)*75.f);
+        if(y%128>104)c-=(int)((y%128-104)*.7f);
+        if(q<.02f)c-=22;
         if(kind==1) {
-            int mortarX=(x+((y/16)%2)*16)%32;
-            if(y%16<2||mortarX<2) c=164;
-            else c=(int)(190+q*12+n*40);
+            int row=y/8, mortarX=(x+(row%2)*8)%16;
+            if(y%8==0||mortarX==0) c=(int)(132+fine*45);
+            else {
+                float brick=hash01(571+(x+(row%2)*8)/16*391+row*733);
+                c=(int)(138+brick*58+q*19+n*22);
+                if(y%8==1)c+=18;
+                if(y%8==7||mortarX==15)c-=17;
+            }
         } else if(kind==2) {
             if(x%128<4||y%128<4) c=145;
             else c=(int)(215+q*17+n*13);
@@ -4369,24 +4502,25 @@ static Image MakeFacade(int kind) {
         int w=kind==2?108:70, h=kind==2?103:82;
         // Deep recess, cream mullions and window sash.
         ImageDrawRectangle(&im,x-6,y-7,w+12,h+15,C(151,148,141));
-        ImageDrawRectangle(&im,x-4,y-4,w+8,h+8,C(242,240,234));
+        ImageDrawRectangle(&im,x-4,y-4,w+8,h+8,C(209,201,184));
         ImageDrawRectangle(&im,x,y,w,h,C(43,54,67));
         for(int yy=2;yy<h-2;yy++) for(int xx=2;xx<w-2;xx++) {
             float u=xx/(float)w,v=yy/(float)h;
             float light=Cl(.55f+.45f*(1.f-v)+.09f*sinf(u*8.f+v*3.f),0.f,1.f);
-            int r=(int)(47+39*light),g=(int)(64+55*light),b=(int)(85+70*light);
+            float grime=hash01(x*71+y*53+xx*310+yy*631)*4.f;
+            int r=(int)(23+35*light+grime),g=(int)(29+43*light+grime),b=(int)(35+50*light+grime);
             // Window material remains blue-rich for the existing night/glass shader.
             ImageDrawPixel(&im,x+xx,y+yy,C(r,g,b));
         }
         // Reflected sky strip and subtle pane divisions.
-        ImageDrawRectangle(&im,x+3,y+3,w-6,9,C(115,148,191));
-        ImageDrawRectangle(&im,x+w/2-2,y+2,4,h-4,C(220,221,214));
-        ImageDrawRectangle(&im,x+2,y+h/3,w-4,3,C(214,216,212));
+        ImageDrawRectangle(&im,x+3,y+3,w-6,9,C(81,100,118));
+        ImageDrawRectangle(&im,x+w/2-2,y+2,4,h-4,C(174,170,155));
+        ImageDrawRectangle(&im,x+2,y+h/3,w-4,3,C(174,170,155));
         if((fx+fy)%2 && kind!=2) {
             ImageDrawRectangle(&im,x+3,y+h-25,w/2-7,22,C(162,169,170));
             for(int i=0;i<4;i++)ImageDrawRectangle(&im,x+4+i*(w/2-8)/4,y+h-24,2,20,C(137,146,153));
         }
-        ImageDrawRectangle(&im,x-7,y+h+4,w+14,4,C(239,235,222));
+        ImageDrawRectangle(&im,x-7,y+h+4,w+14,4,C(198,190,173));
         ImageDrawRectangle(&im,x-7,y+h+8,w+14,3,C(159,157,150));
     }
     return im;
@@ -4450,6 +4584,33 @@ static void LoadAssets() {
 // ----------------------------------------------------------------------------
 //  main
 // ----------------------------------------------------------------------------
+// A compact in-car radio display, separate from the vehicle speedometer.
+static void DrawRadioHud() {
+    const float W=(float)GetScreenWidth(), H=(float)GetScreenHeight();
+    const float bw=std::min(400.f,W*.46f), bh=76.f, x=(W-bw)*.5f, y=H-148.f;
+    DrawRectangleRounded({x,y,bw,bh},.18f,8,C(15,24,39,230));
+    const Color accent=C(110,220,172);
+    const char* status="Радио выключено";
+    std::string track;
+    if(g_radio.enabled()) {
+        if(!g_radio.count()) status="Добавьте MP3 в папку radio";
+        else if(!g_radio.ready()) status="Аудиоустройство недоступно";
+        else if(g_radio.failed()) status="Не удалось открыть MP3";
+        else if(g_radio.loaded()) { status=""; track=g_radio.title(); }
+        else status="Загрузка MP3...";
+    }
+    char info[110];
+    if(g_radio.loaded() && g_radio.enabled())
+        snprintf(info,sizeof(info),"РАДИО  %zu / %zu   •   %d%%",g_radio.number(),g_radio.count(),g_radio.volume());
+    else snprintf(info,sizeof(info),"РАДИО   •   %d%%",g_radio.volume());
+    Txt(info,x+12,y+7,15,accent,false);
+    Txt(Ell(track.empty()?status:track,bw-24,18).c_str(),x+12,y+25,18,WHITE,false);
+    DrawRectangleRounded({x+12,y+47,bw-24,3},1.f,4,C(55,69,87));
+    if(g_radio.enabled() && g_radio.loaded() && g_radio.duration()>0)
+        DrawRectangleRounded({x+12,y+47,(bw-24)*Cl(g_radio.position()/g_radio.duration(),0.f,1.f),3},1.f,4,accent);
+    TxtC("F4  ВКЛ   F5  <   F6  >   F9  %",W*.5f,y+54,14,C(185,201,218),false);
+}
+
 // Sound uses game state only. It never advances gameplay or changes physics.
 static void UpdateAudioFrame() {
     static int oldScene=-1;
@@ -4493,6 +4654,24 @@ static void UpdateAudioFrame() {
        (uiOpen && (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)||IsKeyPressed(KEY_ENTER))))) g_audio.click();
     oldScene=(int)g_scene; oldPhone=g_phone; oldMap=g_bigMap; oldCar=pl.car;
     g_audio.update(state);
+    // Function keys never consume driving, camera or phone text controls.
+    // The local radio pauses on foot, in menus, or while using another UI.
+    if(state.active && state.inCar && !uiOpen) {
+        bool changed=false;
+        if(IsKeyPressed(KEY_F4)) { g_radio.toggle(); changed=true; }
+        else if(IsKeyPressed(KEY_F5)) { g_radio.step(-1); changed=true; }
+        else if(IsKeyPressed(KEY_F6)) { g_radio.step(1); changed=true; }
+        else if(IsKeyPressed(KEY_F9)) {
+            g_radio.setVolume(g_radio.volume()>=100?0:(g_radio.volume()/20+1)*20);
+            changed=true;
+        }
+        if(changed) {
+            g_settings.radioVolume=g_radio.volume(); g_settings.radioEnabled=g_radio.enabled();
+            SaveSettings();
+        }
+    }
+    g_radio.update(state.active && state.inCar,!uiOpen,g_settings.audioVolume,GetFrameTime());
+    if(state.active && state.inCar && !uiOpen && !g_help) DrawRadioHud();
     if(toastSeconds>0.f) {
         char label[96];
         if(g_audio.ready()) snprintf(label,sizeof(label),"Звук: %d%%  ·  F7 / F8",g_settings.audioVolume);
@@ -4530,6 +4709,7 @@ int main(int argc, char** argv) {
     rlSetClipPlanes(0.4, 2500.0);
     LoadAssets();
     if (!smoke) g_audio.init(g_settings.audioVolume);
+    g_radio.init(city::radio::applicationDirectory(GetApplicationDirectory())/"radio",g_audio.ready(),g_settings.radioVolume,g_settings.radioEnabled);
     g_cam.fovy = 65.f; g_cam.projection = CAMERA_PERSPECTIVE; g_cam.up = Vector3{0, 1, 0};
 
     int stage = 0; float shown = 0.f, loadT = 0.f;
@@ -4581,7 +4761,43 @@ int main(int argc, char** argv) {
                 DrawWorld(false);
                 if(g_shaderOn)EndShaderMode();
                 EndMode3D();rlEnableBackfaceCulling();
-                DrawLabels();FuelLabels();DrawHUD();if(i==1){rlDrawRenderBatchActive();TakeScreenshot("gta-station.png");}EndDrawing();
+                DrawLabels();FuelLabels();DrawHUD();
+                if(i==1){
+                    rlDrawRenderBatchActive();TakeScreenshot("gta-station.png");
+                    DrawRadioHud();rlDrawRenderBatchActive();TakeScreenshot("gta-radio.png");
+                }
+                EndDrawing();
+            }
+            // Real game renderer, an additional street-level capture (no UI or
+            // pre-rendered backdrop). Choose a dense existing block, not a new map.
+            pl.car=-1; testCar.mode=M_PARK; g_clockOff=55.f;
+            float best=-1.f; Vector2 bestP=SPAWN, bestD=Fwd(.6f);
+            for(const Edge& edge:edges) {
+                if(edge.cls>2||edge.len<65.f)continue;
+                for(float u:{.24f,.46f,.68f}) for(int side:{-1,1}) {
+                    Vector2 rd=nodes[edge.a].p+edge.d*(edge.len*u);
+                    Vector2 q=rd+RightOf(edge.d)*((edge.hw+2.25f)*side);
+                    Vector2 look=Norm(edge.d*.85f-RightOf(edge.d)*(.53f*side));
+                    if(PointInAnyBuilding(q,2.f)||PointInAnyBuilding(q-look*4.f,1.f)||StationReserve(q,8.f))continue;
+                    float score=0.f;
+                    for(const Building& b:blds) {
+                        if(b.kind>=98)continue;
+                        Vector2 d=b.c-q; float l=Len(d);
+                        if(l<92.f && Dot(d,look)>l*.48f)score+=(92.f-l)*(.8f+(b.kind==2?.4f:0.f));
+                    }
+                    if(score>best) {best=score;bestP=q;bestD=look;}
+                }
+            }
+            pl.p=bestP;pl.y=0.f;pl.yaw=atan2f(bestD.x,bestD.y);g_camYaw=pl.yaw;
+            g_camPitch=.115f;g_skipMouse=3;UpdateCamera(0);
+            for(int i=0;i<2;++i) {
+                BeginDrawing();ClearBackground(BLACK);GfxFrame();DrawSky();rlDisableBackfaceCulling();BeginMode3D(g_cam);
+                if(g_shaderOn)BeginShaderMode(g_shader);
+                DrawWorld(false);
+                if(g_shaderOn)EndShaderMode();
+                EndMode3D();rlEnableBackfaceCulling();
+                if(i==1){rlDrawRenderBatchActive();TakeScreenshot("gta-cinematic.png");}
+                EndDrawing();
             }
         }
         CloseWindow(); return 0;
@@ -4679,6 +4895,7 @@ int main(int argc, char** argv) {
         EndDrawing();
     }
     if (g_rec) StopRec();
+    g_radio.shutdown(); // unload music before closing its shared audio device
     g_audio.shutdown();
     CloseWindow();
     return 0;

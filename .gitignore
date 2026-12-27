@@ -14,3 +14,11 @@
 
 /gta-station.png
 /gta-mayor.png
+
+/build-local/
+/gta-cinematic.png
+/gta-radio.png
+
+# Personal radio tracks are local only; never commit them.
+radio/*
+!radio/README.txt

@@ -20,6 +20,8 @@ struct Settings {
     bool fpsCounter = false;
     int mouseSensitivity = 100;
     int audioVolume = 75;
+    int radioVolume = 60;
+    bool radioEnabled = true;
 };
 inline Settings readSettings(std::istream& input) {
     Settings s;
@@ -39,13 +41,15 @@ inline Settings readSettings(std::istream& input) {
         else if (key == "fps_counter" && (n == 0 || n == 1)) s.fpsCounter = n != 0;
         else if (key == "mouse_sensitivity" && n >= 50 && n <= 200) s.mouseSensitivity = n;
         else if (key == "audio_volume" && n >= 0 && n <= 100) s.audioVolume = n;
+        else if (key == "radio_volume" && n >= 0 && n <= 100) s.radioVolume = n;
+        else if (key == "radio_enabled" && (n == 0 || n == 1)) s.radioEnabled = n != 0;
     }
     return s;
 }
 inline void writeSettings(std::ostream& out, const Settings& s) {
     out << "quality=" << s.quality << "\nfps=" << s.fps
         << "\nfullscreen=" << int(s.fullscreen) << "\nfps_counter=" << int(s.fpsCounter)
-        << "\nmouse_sensitivity=" << s.mouseSensitivity << "\naudio_volume=" << s.audioVolume << '\n';
+        << "\nmouse_sensitivity=" << s.mouseSensitivity << "\naudio_volume=" << s.audioVolume << "\nradio_volume=" << s.radioVolume << "\nradio_enabled=" << int(s.radioEnabled) << '\n';
 }
 struct RoadLink { int to; float length; };
 using Graph = std::vector<std::vector<RoadLink>>;
