@@ -3846,7 +3846,10 @@ static void DrawHUD() {
         int i = FindEnterCar();
         if (i >= 0) { snprintf(b, sizeof(b), "F — сесть в «%s»", CT[cars[i].type].name); TxtC(b, W * 0.5f, H * 0.78f, 30, WHITE); }
     } else TxtC("F — выйти из машины", W * 0.5f, H - 60, 22, C(230, 230, 230, 190));
-    if (g_msgT > 0 && g_msg[0]) TxtC(g_msg, W * 0.5f, H * 0.14f, 34, C(255, 255, 255, (int)Cl(g_msgT * 255.f, 0.f, 255.f)));
+    if (g_msgT > 0 && g_msg[0]) {
+        float msgSize=std::min(34.f,W*.027f);
+        TxtC(Ell(g_msg,W-32.f,msgSize).c_str(),W*.5f,H*.14f,msgSize,C(255,255,255,(int)Cl(g_msgT*255.f,0.f,255.f)));
+    }
     if (pl.bustT > 0.1f) { DrawRectangle(W / 2 - 150, (int)(H * 0.7f), 300, 14, C(20, 20, 24, 220)); DrawRectangle(W / 2 - 148, (int)(H * 0.7f) + 2, (int)(296 * Cl(pl.bustT / 3.f, 0, 1)), 10, C(80, 120, 255)); TxtC("ВАС ЗАДЕРЖИВАЮТ!", W * 0.5f, H * 0.7f - 34, 26, C(120, 160, 255)); }
     if (g_settings.fpsCounter) {
         char perf[60]; snprintf(perf,sizeof(perf),"FPS %d  /  %s", GetFPS(),QUALITY_NAMES[g_quality]);
@@ -5116,7 +5119,7 @@ int main(int argc, char** argv) {
     }
     SetWindowMinSize(640, 480);
     SetExitKey(KEY_NULL);
-    SetTargetFPS(smoke?0:g_settings.fps);
+    SetTargetFPS(smoke&&(!lowSpec||gpuTest)?0:g_settings.fps);
     if (g_settings.fullscreen && !smoke) { int m = GetCurrentMonitor(); SetWindowSize(GetMonitorWidth(m), GetMonitorHeight(m)); ToggleFullscreen(); }
     rlSetClipPlanes(0.4, 2500.0);
     LoadAssets();
