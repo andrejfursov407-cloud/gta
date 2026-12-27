@@ -14,9 +14,10 @@
 
 namespace city {
 struct Settings {
-    int quality = 1;      // 0 low, 1 balanced, 2 high
-    int fps = 60;
-    bool fullscreen = true;
+    int quality = 0;      // low by default on older graphics cards
+    int fps = 30;
+    bool fullscreen = false;
+    int windowPreset = 1; // 800x600 / 960x540 / 1280x720
     bool fpsCounter = false;
     int mouseSensitivity = 100;
     int audioVolume = 75;
@@ -37,6 +38,7 @@ inline Settings readSettings(std::istream& input) {
         if (result.ec != std::errc{} || result.ptr != value.data() + value.size()) continue;
         if (key == "quality" && n >= 0 && n <= 2) s.quality = n;
         else if (key == "fps" && (n == 30 || n == 60 || n == 120)) s.fps = n;
+        else if (key == "window_preset" && n >= 0 && n <= 2) s.windowPreset = n;
         else if (key == "fullscreen" && (n == 0 || n == 1)) s.fullscreen = n != 0;
         else if (key == "fps_counter" && (n == 0 || n == 1)) s.fpsCounter = n != 0;
         else if (key == "mouse_sensitivity" && n >= 50 && n <= 200) s.mouseSensitivity = n;
@@ -48,9 +50,21 @@ inline Settings readSettings(std::istream& input) {
 }
 inline void writeSettings(std::ostream& out, const Settings& s) {
     out << "quality=" << s.quality << "\nfps=" << s.fps
-        << "\nfullscreen=" << int(s.fullscreen) << "\nfps_counter=" << int(s.fpsCounter)
+        << "\nwindow_preset=" << s.windowPreset << "\nfullscreen=" << int(s.fullscreen) << "\nfps_counter=" << int(s.fpsCounter)
         << "\nmouse_sensitivity=" << s.mouseSensitivity << "\naudio_volume=" << s.audioVolume << "\nradio_volume=" << s.radioVolume << "\nradio_enabled=" << int(s.radioEnabled) << '\n';
 }
+inline std::pair<int,int> windowDimensions(int preset) {
+    switch(preset) {
+        case 0:return {800,600};
+        case 2:return {1280,720};
+        default:return {960,540};
+    }
+}
+inline void lowSpec(Settings& s) {
+    s.quality=0; s.fps=30; s.fullscreen=false; s.windowPreset=1; s.fpsCounter=true;
+}
+// The rendering profile NEVER changes traffic, collisions, route graph or simulation state.
+inline float detailScale(int quality) { return quality<=0?.42f:quality==1?.82f:1.f; }
 struct RoadLink { int to; float length; };
 using Graph = std::vector<std::vector<RoadLink>>;
 struct Route {

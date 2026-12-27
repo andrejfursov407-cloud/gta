@@ -10,6 +10,7 @@
 #include <string>
 #include <cmath>
 #include <cstdio>
+#include <cstdarg>
 #include <cstdlib>
 #include <algorithm>
 #include <initializer_list>
@@ -21,6 +22,15 @@
 #include "city_audio.hpp"
 #include "city_radio.hpp"
 #include "city_economy.hpp"
+
+#ifdef _WIN32
+// Driver hints for switchable laptop graphics; the OS/driver can still override.
+// Explicit exports work with MSVC and MinGW. No system settings are modified.
+extern "C" {
+__declspec(dllexport) unsigned long AmdPowerXpressRequestHighPerformance = 1UL;
+__declspec(dllexport) unsigned long NvOptimusEnablement = 1UL;
+}
+#endif
 #include "city_roadworks.hpp"
 #include "city_services.hpp"
 
@@ -515,12 +525,12 @@ static Font g_font;
 static city::Settings g_settings;
 static city::audio::CityAudio g_audio;
 static city::radio::Radio g_radio;
-static int g_quality = 1;    // low / balanced / high
+static int g_quality = 0;    // low / balanced / high
 static int g_weather = 0;    // clear / overcast / rain (visual only)
 static float g_weatherMix = 0.f, g_rainMix = 0.f;
 static const char* QUALITY_NAMES[] = {"Низкая", "Средняя", "Высокая"};
 static const char* WEATHER_NAMES[] = {"Ясно", "Облачно", "Дождь"};
-static float DetailScale() { return g_quality == 0 ? 0.62f : (g_quality == 1 ? 0.82f : 1.f); }
+static float DetailScale() { return city::detailScale(g_quality); }
 static bool SaveSettings() {
     std::ofstream out("lipetsk-settings.ini", std::ios::trunc);
     if (!out) return false;
@@ -535,11 +545,12 @@ static bool g_lightsOn = false, g_kasko = false;         // мигалки сл�
 static float g_osago = 0.f;                              // сколько секунд ещё действует ОСАГО
 static int g_ownCar = -1;                                // последняя машина игрока (для эвакуации)
 static void CycleQuality();
+static void LoadFancyAssets();
 enum { MT_EMIS = 1, MT_GLASS = 2, MT_PAINT = 3, MT_WALK = 6, MT_ASPH = 7, MT_GRASS = 8, MT_FOL = 9, MT_METAL = 10 };   // материал кодируется в альфе вершины
 static inline Color Mt(Color c, int code) { c.a = (unsigned char)(255 - code); return c; }
 static inline float hash01(int i) { unsigned x = (unsigned)i * 2654435761u; x ^= x >> 15; x *= 2246822519u; x ^= x >> 13; return (float)(x & 0xFFFF) / 65535.f; }
 static inline float ShadeN(float nx, float nz) { if (g_shaderOn) return 1.f; return 0.74f + 0.26f * (nx * 0.6f + nz * 0.8f); }
-static Color Fogged(Color c, float d) { if (g_shaderOn) return c; float t = Cl((d - 170.f) / 260.f, 0.f, 1.f); return t <= 0 ? c : Mix(c, FOG, t); }
+static Color Fogged(Color c, float d) { if (g_shaderOn) return c; float t = Cl((d - (g_quality==0?105.f:170.f)) / (g_quality==0?110.f:260.f), 0.f, 1.f); return t <= 0 ? c : Mix(c, FOG, t); }
 
 static void CubeS(float w, float h, float d, Color c) {
     float x = w * 0.5f, y = h * 0.5f, z = d * 0.5f, cg = cosf(g_yaw), sg = sinf(g_yaw);
@@ -571,7 +582,7 @@ static void PartR(float x, float y, float z, float rx, float w, float h, float d
 static void GroundQuad(float x, float y, float z, float yaw, float w, float d, Texture2D texture, float repeat, Color color, bool continuousUV = false) {
     float ax = w * 0.5f, az = d * 0.5f;
     float cs = cosf(yaw), sn = sinf(yaw);
-    rlSetTexture(texture.id);
+    rlSetTexture(texture.id?texture.id:rlGetTextureIdDefault());
     rlBegin(RL_QUADS);
     rlColor4ub(color.r, color.g, color.b, color.a);
     const Vector2 corners[] = {{-ax,-az},{-ax,az},{ax,az},{ax,-az}};
@@ -586,10 +597,12 @@ static void GroundQuad(float x, float y, float z, float yaw, float w, float d, T
     rlEnd(); rlSetTexture(0);
 }
 static void GroundSurface(float x, float y, float z, float yaw, float w, float h, float d, Color color, Texture2D texture, float repeat) {
-    if (g_quality == 0 || !texture.id) {
-        BoxW(x,y,z,yaw,w,h,d,color);
+    if (g_quality == 0) {
+        // One top quad rather than all six sides of a flat road/ground box.
+        GroundQuad(x,y+h*.5f+.001f,z,yaw,w,d,Texture2D{},repeat,color,true);
         return;
     }
+    if (!texture.id) {BoxW(x,y,z,yaw,w,h,d,color);return;}
     GroundQuad(x,y+h*0.5f+0.001f,z,yaw,w,d,texture,repeat,color,true);
 }
 static void ContactShadow(float x,float z,float yaw,float w,float d,float opacity=1.f) {
@@ -623,7 +636,9 @@ static bool Visible(Vector2 p, float r) {
     if (g_shadowPass) return true;
     Vector2 d = p - g_cam2; float dist = Len(d);
     if (dist < r + 6.f) return true;
-    return Dot(d, g_camF) / dist > -0.2f;
+    // On the oldest GPUs avoid issuing calls for scenery outside a conservative
+    // horizontal view cone. The radius allowance keeps large blocks from popping.
+    return Dot(d,g_camF)/dist > (g_quality==0 ? .25f-r/dist : -.2f);
 }
 
 static void DrawBuilding(const Building& b, float dist) {
@@ -663,7 +678,7 @@ static void DrawBuilding(const Building& b, float dist) {
     rlEnd();
     rlSetTexture(0);
     Part(0, h + 0.25f, 0, b.w + 0.5f, 0.5f, b.d + 0.5f, Fogged(C(96, 96, 100), dist));
-    if (b.kind <= 2 && dist < 120.f * DetailScale()) {
+    if (b.kind <= 2 && dist < (g_quality==0?35.f:120.f*DetailScale())) {
         Color dk = C(70, 72, 78), cn = C(176, 174, 168);
         Part(0, h + 0.75f, z + 0.1f, b.w + 0.7f, 0.6f, 0.18f, cn); Part(0, h + 0.75f, -z - 0.1f, b.w + 0.7f, 0.6f, 0.18f, cn);
         Part(x + 0.1f, h + 0.75f, 0, 0.18f, 0.6f, b.d + 0.7f, cn); Part(-x - 0.1f, h + 0.75f, 0, 0.18f, 0.6f, b.d + 0.7f, cn);
@@ -671,7 +686,7 @@ static void DrawBuilding(const Building& b, float dist) {
         for (int k = 0; k < 3; k++) Part(sinf(seed + k * 2.1f) * x * 0.5f, h + 1.1f, cosf(seed * 1.3f + k) * z * 0.6f, 1.4f, 0.9f, 1.2f, Mt(C(150, 152, 158), MT_METAL));
         Part(x * 0.3f, h + 2.6f, z * 0.2f, 0.08f, 3.f, 0.08f, dk);
         if (b.kind <= 1) { Part(0, 1.2f, z + 0.06f, 1.7f, 2.4f, 0.1f, C(60, 50, 44)); Part(0, 2.6f, z + 0.6f, 2.8f, 0.14f, 1.3f, cn); }
-        if (b.kind == 0 && dist < 80.f * DetailScale()) {
+        if (b.kind == 0 && g_quality>0 && dist < 80.f * DetailScale()) {
             int floors = (int)(h / 3.f);
             for (int f = 1; f < floors; f += 2) for (float zz = -z + 3.f; zz < z - 2.f; zz += 6.f) {
                 Part(x + 0.5f, f * 3.f + 0.1f, zz, 1.0f, 0.12f, 2.6f, cn);
@@ -741,6 +756,12 @@ static void DrawHuman(Vector3 pos, float yaw, float anim, float lie, float punch
     rlPushMatrix(); rlTranslatef(pos.x, pos.y, pos.z); rlRotatef(yaw * RAD2DEG, 0, 1, 0); g_yaw = yaw;
     if (lie > 0) { rlTranslatef(0, 0.25f * lie, 0); rlRotatef(-88.f * lie, 1, 0, 0); }
     float sw = sinf(anim) * 34.f;
+    if(g_quality==0&&!hasJacket&&wk<0&&!phone&&lie<.01f&&punch<.01f&&Dist({pos.x,pos.z},g_cam2)>25.f) {
+        Part(0,1.18f,0,.49f,.65f,.29f,shirt);
+        Part(0,1.65f,0,.24f,.31f,.24f,skin);
+        for(int k:{-1,1})PartR(k*.13f,.46f,0,sw*k,.20f,.83f,.22f,pants);
+        rlPopMatrix();return;
+    }
     for (int s = -1; s <= 1; s += 2) {
         rlPushMatrix(); rlTranslatef(0.13f*s,0.88f,0); rlRotatef(sw*s,1,0,0);
         if(smooth) {
@@ -819,7 +840,18 @@ static void Wheel(float x, float z, float r, float wd, bool detail) {
 static void DrawCar(const Car& c, float dist, double t) {
     const CarType& T = CT[c.type];
     Color paint = Mt(Fogged(c.dead ? C(30, 30, 32) : c.col, dist), MT_PAINT);
-    bool det = dist < 85.f * DetailScale();
+    bool det = dist < (g_quality==0 ? 19.f : 85.f*DetailScale());
+    if(g_quality==0 && dist>48.f) {
+        float L=T.L,W=T.W,H=T.H;
+        rlPushMatrix();rlTranslatef(c.p.x,.1f+c.lift,c.p.y);rlRotatef(c.yaw*RAD2DEG,0,1,0);g_yaw=c.yaw;
+        Part(0,.35f+H*.22f,0,W,H*.44f,L,paint);
+        bool tall=c.type==4||c.type==6||c.type==7||c.type==8||c.type==10;
+        Part(0,.35f+H*.63f,-L*.04f,W*.85f,H*.38f,L*(tall?.72f:.48f),C(35,47,56));
+        for(int sx:{-1,1})for(int sz:{-1,1})Part(sx*W*.43f,.27f,sz*L*.33f,.24f,.52f,.52f,C(30,29,30));
+        if(IsPol(c.type)||c.type==6||c.type==7||c.type==8)
+            Part(0,.40f+H*.85f,0,W*.52f,.13f,.24f,Mt(C(55,105,202),MT_EMIS));
+        rlPopMatrix();return;
+    }
     if (c.lift < .15f && dist < 90.f*DetailScale()) ContactShadow(c.p.x,c.p.y,c.yaw,T.W*1.35f,T.L*1.15f,1.f);
     rlPushMatrix(); rlTranslatef(c.p.x, 0.1f + c.lift, c.p.y); rlRotatef(c.yaw * RAD2DEG, 0, 1, 0); g_yaw = c.yaw;
     float L = T.L, W = T.W, H = T.H;
@@ -910,7 +942,7 @@ static void DrawCar(const Car& c, float dist, double t) {
 }
 
 static void DrawTree(const Tree& t, float dist) {
-    bool det = dist < 75.f * DetailScale();
+    bool det = g_quality>0 && dist < 75.f*DetailScale();
     Color trunk = Fogged(C(92, 66, 44), dist);
     if (t.kind == 0) {
         Color g1 = Mt(Fogged(C(70, 130, 60), dist), MT_FOL), g2 = Mt(Fogged(C(92, 152, 70), dist), MT_FOL), g3 = Mt(Fogged(C(58, 112, 52), dist), MT_FOL);
@@ -3135,7 +3167,8 @@ static void DrawWorld(bool shadow) {
     Vector2 cam = shadow ? Vector2{g_cam.target.x, g_cam.target.z} : g_cam2;
     g_shadowPass = shadow;
     auto LIM = [&](float v) { return shadow ? std::min(v, 125.f) : v * DetailScale(); };
-    const float roadRange = 420.f * DetailScale();
+    const float roadRange = g_quality==0?210.f:420.f*DetailScale();
+    const int roadSides=g_quality==0?9:20;
     if (!shadow) {
         GroundSurface(0,-.05f,0,0,3200,.1f,2800,Mt(C(124,133,91),MT_GRASS),g_texGrass,5.f);
         { Vector2 a = M2W(55, 35), b = M2W(232, 128);
@@ -3150,7 +3183,7 @@ static void DrawWorld(bool shadow) {
             if (Dist(m, cam) > roadRange + e.len * 0.5f) continue;
             GroundSurface(m.x,.02f,m.y,atan2f(e.d.x,e.d.y),2*(e.hw+4.f),.04f,e.len+.2f,walk,g_texPaving,2.4f);
         }
-        for (const Node& n : nodes) if (n.adj.size() >= 3 && Dist(n.p, cam) < roadRange) DrawCylinder(Vector3{n.p.x, 0.f, n.p.y}, n.maxhw + 4.f, n.maxhw + 4.f, 0.04f, 20, walk);
+        for (const Node& n : nodes) if (n.adj.size() >= 3 && Dist(n.p, cam) < roadRange) DrawCylinder(Vector3{n.p.x, 0.f, n.p.y}, n.maxhw + 4.f, n.maxhw + 4.f, 0.04f, roadSides, walk);
         DrawCylinder(Vector3{MON.x, 0.f, MON.y}, 34.5f, 34.5f, 0.04f, 36, walk);
         for (const Edge& e : edges) {
             Vector2 m = (nodes[e.a].p + nodes[e.b].p) * 0.5f;
@@ -3165,10 +3198,10 @@ static void DrawWorld(bool shadow) {
                 }
             }
         }
-        for (const Node& n : nodes) if (n.adj.size() >= 3 && Dist(n.p, cam) < roadRange) DrawCylinder(Vector3{n.p.x, 0.f, n.p.y}, n.maxhw + 0.3f, n.maxhw + 0.3f, 0.1f, 20, asph);
+        for (const Node& n : nodes) if (n.adj.size() >= 3 && Dist(n.p, cam) < roadRange) DrawCylinder(Vector3{n.p.x, 0.f, n.p.y}, n.maxhw + 0.3f, n.maxhw + 0.3f, 0.1f, roadSides, asph);
         DrawCylinder(Vector3{MON.x, 0.f, MON.y}, 30.5f, 30.5f, 0.1f, 36, asph);
         DrawCylinder(Vector3{MON.x, 0.f, MON.y}, 11.5f, 11.5f, 0.26f, 28, Mt(C(120, 170, 96), MT_GRASS));
-        DrawCylinder(Vector3{W0.x, 0.f, W0.y}, 11.f, 11.f, 0.1f, 20, asph);
+        DrawCylinder(Vector3{W0.x, 0.f, W0.y}, 11.f, 11.f, 0.1f, roadSides, asph);
         DrawCylinder(Vector3{W0.x, 0.1f, W0.y}, 4.f, 4.f, 0.2f, 16, Mt(C(120, 170, 96), MT_GRASS));
         // бордюры вдоль дорог (обрываются у перекрёстков)
         for (const Edge& e : edges) {
@@ -3181,10 +3214,10 @@ static void DrawWorld(bool shadow) {
         }
         // пешеходные переходы
         for (const Node& n : nodes) {
-            if (n.adj.size() < 3 || n.border || Dist(n.p, cam) > 150.f || Dist(n.p, MON) < 40.f) continue;
+            if (n.adj.size() < 3 || n.border || Dist(n.p, cam) > (g_quality==0?65.f:150.f) || Dist(n.p, MON) < 40.f) continue;
             for (const Link& l : n.adj) {
                 Vector2 d = Norm(nodes[l.n].p - n.p), c0 = n.p + d * (n.maxhw + 3.0f); float yaw = atan2f(d.x, d.y); int N = (int)l.hw;
-                for (int k = -N; k <= N; k++) { Vector2 q = c0 + RightOf(d) * ((float)k * 0.95f); BoxW(q.x, 0.108f, q.y, yaw, 0.5f, 0.012f, 3.2f, C(232, 232, 226)); }
+                for (int k = -N; k <= N; k++) { Vector2 q = c0 + RightOf(d) * ((float)k * 0.95f); if(g_quality==0) GroundQuad(q.x,.118f,q.y,yaw,.5f,3.2f,Texture2D{},1.f,C(232,232,226)); else BoxW(q.x,0.108f,q.y,yaw,.5f,.012f,3.2f,C(232,232,226)); }
             }
         }
         { Vector2 lc = M2W(508, 330); Color fc = Mt(C(150, 152, 156), MT_METAL);       // штрафстоянка
@@ -3225,7 +3258,7 @@ static void DrawWorld(bool shadow) {
         float d = Dist(b.c, cam); if (d > LIM(480.f) + b.r || !Visible(b.c, b.r)) continue;
         DrawBuilding(b, d);
     }
-    {
+    if(g_quality>0||Dist(MON,cam)<240.f) {
         Color st = Mt(C(190, 190, 194), MT_WALK);
         BoxW(MON.x, 0.6f, MON.y, 0, 12, 1.2f, 12, Mt(C(150, 150, 156), MT_WALK));
         BoxW(MON.x, 2.4f, MON.y, 0, 7, 2.4f, 7, st);
@@ -3390,7 +3423,7 @@ void main() {
 )GLSL";
 
 static Shader g_shader;
-static bool g_shaderLoaded = false, g_shadowOk = false;
+static bool g_shaderLoaded = false, g_shadowOk = false, g_lightingAttempted=false, g_shadowAttempted=false;
 static RenderTexture2D g_shadowRT;
 static const int SHADOW_RES = 2048;
 static const float SHADOW_SPAN = 170.f;
@@ -3432,7 +3465,12 @@ static void UpdateAtmosphere() {
     for (int i = 0; i < 3; ++i) A_sunCol[i] *= 1.f - g_weatherMix * .55f;
     A_fogDen = Lp(0.00265f, 0.0030f, g_night) + .0021f * g_rainMix;
 }
-static bool InitGraphics() {
+static bool InitLighting() {
+    if(g_lightingAttempted)return g_shaderLoaded;
+    g_lightingAttempted=true;
+    // OpenGL 2.1 builds intentionally use Raylib's default shader (GLSL 120);
+    // never try the optional GLSL 330 lighting shader on that renderer.
+    if(rlGetVersion()<RL_OPENGL_33) {g_quality=0;return false;}
     g_shader = LoadShaderFromMemory(GFX_VS, GFX_FS);
     g_shaderLoaded = (g_shader.id != rlGetShaderIdDefault());
     if (!g_shaderLoaded) { g_quality = 0; return false; }
@@ -3440,7 +3478,14 @@ static bool InitGraphics() {
     L_ambGnd = GetShaderLocation(g_shader, "ambGnd"); L_view = GetShaderLocation(g_shader, "viewPos"); L_fogCol = GetShaderLocation(g_shader, "fogCol");
     L_fogDen = GetShaderLocation(g_shader, "fogDen"); L_night = GetShaderLocation(g_shader, "night"); L_shadowOn = GetShaderLocation(g_shader, "shadowOn");
     L_lightVP = GetShaderLocation(g_shader, "lightVP"); L_shadowMap = GetShaderLocation(g_shader, "shadowMap"); L_texel = GetShaderLocation(g_shader, "texel");
-    // карта теней (как в примере raylib shaders_shadowmap)
+    float tx=1.f/(float)SHADOW_RES;SetShaderValue(g_shader,L_texel,&tx,SHADER_UNIFORM_FLOAT);
+    return true;
+}
+static bool InitShadows() {
+    if(g_shadowAttempted)return g_shadowOk;
+    g_shadowAttempted=true;
+    if(!InitLighting())return false;
+    // Only high quality allocates the shadow-map texture.
     g_shadowRT.id = rlLoadFramebuffer();
     g_shadowRT.texture.width = SHADOW_RES; g_shadowRT.texture.height = SHADOW_RES;
     if (g_shadowRT.id > 0) {
@@ -3451,9 +3496,7 @@ static bool InitGraphics() {
         g_shadowOk = rlFramebufferComplete(g_shadowRT.id);
         rlDisableFramebuffer();
     }
-    float tx = 1.f / (float)SHADOW_RES; SetShaderValue(g_shader, L_texel, &tx, SHADER_UNIFORM_FLOAT);
-    if (!g_shadowOk && g_quality > 1) g_quality = 1;
-    return true;
+    return g_shadowOk;
 }
 static Matrix MatMul(Matrix l, Matrix r) {      // как MatrixMultiply в raymath: применить l, затем r
     Matrix m;
@@ -3559,7 +3602,7 @@ static void DrawWeather() {
     if (g_rainMix <= .01f) return;
     const int w = GetScreenWidth(), h = GetScreenHeight();
     DrawRectangle(0, 0, w, h, C(54, 72, 96, (int)(g_rainMix*23.f)));
-    int drops = g_quality == 0 ? 55 : g_quality == 1 ? 110 : 175;
+    int drops = g_quality == 0 ? 26 : g_quality == 1 ? 110 : 175;
     for (int i=0; i<drops; ++i) {
         float speed = 440.f + hash01(i*5+10)*460.f;
         float x = fmodf(hash01(i*5+3)*w + g_time*(speed*.12f), (float)w);
@@ -3569,8 +3612,15 @@ static void DrawWeather() {
     }
 }
 static void CycleQuality() {
-    int maxQ = !g_shaderLoaded ? 0 : (g_shadowOk ? 2 : 1);
-    g_quality = (g_quality + 1) % (maxQ + 1);
+    int next=(g_quality+1)%3;
+    if(next>0) {
+        if(!InitLighting())next=0;
+        else {
+            LoadFancyAssets();
+            if(next==2&&!InitShadows())next=0;
+        }
+    }
+    g_quality=next;
     static const char* nm[3] = {"Графика: классика", "Графика: освещение", "Графика: освещение и тени"};
     g_settings.quality = g_quality; SaveSettings();
     Msg(nm[g_quality], 2.f);
@@ -3580,7 +3630,7 @@ static void DrawLabels() {
     Vector3 cf{g_cam.target.x - g_cam.position.x, g_cam.target.y - g_cam.position.y, g_cam.target.z - g_cam.position.z};
     for (int i = 0; i < NPOIS; i++) {
         Vector2 w = M2W(POIS[i].px, POIS[i].py);
-        float d = Dist(w, g_cam2); if (d > 190.f) continue;
+        float d = Dist(w,g_cam2); if(d>(g_quality==0?105.f:190.f))continue;
         Vector3 wp{w.x, i == 0 ? 46.f : 14.f, w.y};
         Vector3 v{wp.x - g_cam.position.x, wp.y - g_cam.position.y, wp.z - g_cam.position.z};
         if (v.x * cf.x + v.y * cf.y + v.z * cf.z <= 0) continue;
@@ -4416,7 +4466,7 @@ enum { A_PLAY, A_NEW, A_CTRL, A_SETTINGS, A_QUIT };
 struct MenuItem { const char* t; int id; };
 static int g_menuSel = 0;
 
-static int g_windowW = 1280, g_windowH = 720;
+static int g_windowW = 960, g_windowH = 540;
 static void ToggleFS() {
     if (IsWindowFullscreen()) { ToggleFullscreen(); SetWindowSize(g_windowW, g_windowH); }
     else { g_windowW = GetScreenWidth(); g_windowH = GetScreenHeight(); int m = GetCurrentMonitor(); SetWindowSize(GetMonitorWidth(m), GetMonitorHeight(m)); ToggleFullscreen(); }
@@ -4669,7 +4719,7 @@ static void DrawSettings() {
     int W=GetScreenWidth(), H=GetScreenHeight();
     DrawFit(g_menuBlur,g_menuTex,.75f);
     float pw=std::min(690.f,W-36.f), px=(W-pw)*.5f, py=20.f;
-    float rh=std::min(50.f,(H-125.f)/6.f), y=py+70.f;
+    float rh=std::min(50.f,(H-145.f)/7.f), y=py+70.f;
     DrawRectangleRounded({px,py,pw,H-40.f},.08f,8,C(11,20,36,240));
     TxtC("НАСТРОЙКИ ИГРЫ",W*.5f,py+18,31,NavColor(),false);
     auto row=[&](const char* name,const char* value,auto change) {
@@ -4681,6 +4731,15 @@ static void DrawSettings() {
     char fps[32]; snprintf(fps,sizeof(fps),"%d кадров/с",g_settings.fps);
     row("Ограничение FPS",fps,[]{g_settings.fps=g_settings.fps==30?60:g_settings.fps==60?120:30;SetTargetFPS(g_settings.fps);SaveSettings();});
     row("Режим экрана",IsWindowFullscreen()?"Полный экран":"Окно",[]{ToggleFS();});
+    auto dims=city::windowDimensions(g_settings.windowPreset);
+    char res[24];snprintf(res,sizeof(res),"%d x %d",dims.first,dims.second);
+    row("Размер окна",res,[]{
+        g_settings.windowPreset=(g_settings.windowPreset+1)%3;
+        auto d=city::windowDimensions(g_settings.windowPreset);
+        g_windowW=d.first;g_windowH=d.second;
+        if(!IsWindowFullscreen())SetWindowSize(g_windowW,g_windowH);
+        SaveSettings();
+    });
     row("Счётчик FPS",g_settings.fpsCounter?"Включён":"Выключен",[]{g_settings.fpsCounter=!g_settings.fpsCounter;SaveSettings();});
     char mouse[24]; snprintf(mouse,sizeof(mouse),"%d%%",g_settings.mouseSensitivity);
     row("Чувствительность мыши",mouse,[]{g_settings.mouseSensitivity=g_settings.mouseSensitivity>=200?50:g_settings.mouseSensitivity+25;SaveSettings();});
@@ -4853,6 +4912,16 @@ static Image MakeCloudTexture() {
     }
     return im;
 }
+static void LoadFancyAssets() {
+    if(g_facadeBrick.id)return;
+    g_facadeBrick=FinishTexture(MakeFacade(1));
+    g_facadeOffice=FinishTexture(MakeFacade(2));
+    g_texAsphalt=FinishTexture(MakeGroundTexture(0));
+    g_texPaving=FinishTexture(MakeGroundTexture(1));
+    g_texGrass=FinishTexture(MakeGroundTexture(2));
+    g_texContact=FinishTexture(MakeContactTexture(),false);
+    g_texCloud=FinishTexture(MakeCloudTexture(),false);
+}
 static void LoadAssets() {
     Image im = LoadImage("assets/menu.png");
     if (im.data) { g_menuTex = LoadTextureFromImage(im); SetTextureFilter(g_menuTex, TEXTURE_FILTER_BILINEAR); g_menuBlur = MakeBlur(im); }
@@ -4869,14 +4938,12 @@ static void LoadAssets() {
     g_font = LoadFontEx("assets/font.ttf", 44, cp.data(), (int)cp.size());
     SetTextureFilter(g_font.texture, TEXTURE_FILTER_BILINEAR);
     g_facade=FinishTexture(MakeFacade(0));
-    g_facadeBrick=FinishTexture(MakeFacade(1));
-    g_facadeOffice=FinishTexture(MakeFacade(2));
-    g_texAsphalt=FinishTexture(MakeGroundTexture(0));
-    g_texPaving=FinishTexture(MakeGroundTexture(1));
-    g_texGrass=FinishTexture(MakeGroundTexture(2));
-    g_texContact=FinishTexture(MakeContactTexture(),false);
-    g_texCloud=FinishTexture(MakeCloudTexture(),false);
-    InitGraphics();
+    if(g_quality>0) {
+        if(InitLighting()) {
+            LoadFancyAssets();
+            if(g_quality==2&&!InitShadows())g_quality=1;
+        } else g_quality=0;
+    }
     Image ic = LoadImage("assets/icon.png");
     if (ic.data) { ImageFormat(&ic, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8); SetWindowIcon(ic); }
     UnloadImage(ic);
@@ -4984,9 +5051,22 @@ static void UpdateAudioFrame() {
     }
 }
 
+static FILE* g_gpuLog=nullptr;
+static void GpuTrace(int level,const char* format,va_list args) {
+    if(!g_gpuLog)return;
+    std::fprintf(g_gpuLog,"[%d] ",level);std::vfprintf(g_gpuLog,format,args);
+    std::fputc('\n',g_gpuLog);std::fflush(g_gpuLog);
+}
 int main(int argc, char** argv) {
-    bool smoke = argc>1 && strcmp(argv[1],"--smoke-test")==0;
-    bool screenshots = smoke && argc>2 && strcmp(argv[2],"--screenshots")==0;
+    bool smoke=false,screenshots=false,gpuTest=false,lowSpec=false;
+    for(int i=1;i<argc;i++) {
+        if(strcmp(argv[i],"--smoke-test")==0)smoke=true;
+        else if(strcmp(argv[i],"--screenshots")==0)screenshots=true;
+        else if(strcmp(argv[i],"--gpu-test")==0)gpuTest=true;
+        else if(strcmp(argv[i],"--low-spec")==0)lowSpec=true;
+    }
+    if(gpuTest){smoke=true;lowSpec=true;}
+    screenshots=smoke&&screenshots;
     if (argc>1 && strcmp(argv[1],"--self-test")==0) {
         BuildRoads(); BuildFuelStations(); BuildNavGraph();
         for(const auto& st:g_stations)if(!st.valid)return 8;
@@ -5009,13 +5089,31 @@ int main(int argc, char** argv) {
     }
     ChangeDirectory(GetApplicationDirectory());
     { std::ifstream in("lipetsk-settings.ini"); if(in) g_settings=city::readSettings(in); }
+    if(lowSpec)city::lowSpec(g_settings);
+#ifdef GTA_LEGACY_GL
+    g_settings.quality=0;
+#endif
     g_quality=g_settings.quality;
+    if(gpuTest) {
+        g_gpuLog=std::fopen("gta-gpu-diagnostics.txt","w");
+        if(!g_gpuLog)return 31;
+        SetTraceLogCallback(GpuTrace);
+        SetTraceLogLevel(LOG_INFO);
+        std::fprintf(g_gpuLog,"GTA Lipetsk GPU diagnostic; no settings or saves changed.\n");
+    }
+    auto dims=city::windowDimensions(g_settings.windowPreset);
+    g_windowW=dims.first;g_windowH=dims.second;
     unsigned flags=FLAG_WINDOW_RESIZABLE;
     if (g_quality==2) flags|=FLAG_MSAA_4X_HINT;
     if (smoke) flags|=FLAG_WINDOW_HIDDEN;
     SetConfigFlags(flags);
-    InitWindow(1280, 720, "GTA Lipetsk");
+    InitWindow(smoke&&!lowSpec?1280:g_windowW,smoke&&!lowSpec?720:g_windowH,"GTA Lipetsk");
     if (!IsWindowReady()) return 3;
+    if(gpuTest) {
+        std::fprintf(g_gpuLog,"Actual preset: quality=%d, viewport=%dx%d, requested fps=%d; rlGetVersion=%d\n",
+                     g_quality,GetScreenWidth(),GetScreenHeight(),g_settings.fps,rlGetVersion());
+        std::fflush(g_gpuLog);
+    }
     SetWindowMinSize(640, 480);
     SetExitKey(KEY_NULL);
     SetTargetFPS(smoke?0:g_settings.fps);
@@ -5034,7 +5132,26 @@ int main(int argc, char** argv) {
         if (!g_mapTex.id || !g_font.texture.id) { CloseWindow(); return 4; }
         BuildRoads(); BuildFuelStations(); BuildBuildings(); BuildTrees(); pl.p=SPAWN; BuildCams(); NewGame();
         g_scene=SC_PLAY; g_wsel=0; g_skipMouse=3; UpdateCamera(0);
-        if(screenshots&&g_shaderLoaded)g_quality=g_shadowOk?2:1;
+        if(screenshots&&!lowSpec&&InitLighting()) {
+            LoadFancyAssets();g_quality=InitShadows()?2:1;
+        }
+        if(gpuTest) {
+            // Fixed street view, render path identical to game; CPU/GPU render
+            // throughput sample (uncapped, no simulated movement, not an FPS guarantee).
+            constexpr int warmup=12, sample=90;
+            double begin=0;
+            for(int frame=0;frame<warmup+sample;frame++) {
+                if(frame==warmup)begin=GetTime();
+                BeginDrawing();ClearBackground(BLACK);GfxFrame();DrawSky();
+                rlDisableBackfaceCulling();BeginMode3D(g_cam);DrawWorld(false);EndMode3D();rlEnableBackfaceCulling();DrawHUD();
+                if(frame==warmup&&screenshots){rlDrawRenderBatchActive();TakeScreenshot("gta-low-profile.png");}
+                EndDrawing();
+            }
+            double elapsed=GetTime()-begin;
+            if(elapsed>0)std::fprintf(g_gpuLog,"Static street render throughput: %.1f FPS; mean frame %.2f ms (%d sampled frames)\n",sample/elapsed,elapsed*1000/sample,sample);
+            std::fprintf(g_gpuLog,"GPU diagnostic completed successfully.\n");std::fflush(g_gpuLog);
+            CloseWindow();SetTraceLogCallback(nullptr);std::fclose(g_gpuLog);g_gpuLog=nullptr;return 0;
+        }
         if (!SetWaypoint(NearestDestination(M2W(400,328)))) { CloseWindow(); return 5; }
         StartCourier(); if(!g_delivery){CloseWindow(); return 6;}
         // Render real frames through the same game renderer. Only the test can request screenshots.

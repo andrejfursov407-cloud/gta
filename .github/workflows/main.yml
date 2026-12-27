@@ -26,18 +26,40 @@ jobs:
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: xvfb-run -a -s '-screen 0 1280x720x24' ./build/GTA_Lipetsk --smoke-test --screenshots
+      - name: Verify low profile and GPU diagnostic
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: xvfb-run -a -s '-screen 0 1280x720x24' ./build/GTA_Lipetsk --gpu-test --screenshots
       - name: Save actual in-game screenshots
         uses: actions/upload-artifact@v4
         with:
           name: GTA-Lipetsk-Screenshots
-          path: build/gta-*.png
+          path: |
+            build/gta-*.png
+            build/gta-gpu-diagnostics.txt
+          if-no-files-found: error
+      - name: Test full low-profile game and capture gameplay panels
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: xvfb-run -a -s '-screen 0 1280x720x24' ./build/GTA_Lipetsk --smoke-test --low-spec --screenshots
+      - name: Save actual low-profile gameplay screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: GTA-Lipetsk-Low-Profile-Screenshots
+          path: |
+            build/gta-*.png
+            build/gta-gpu-diagnostics.txt
           if-no-files-found: error
   windows-build:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        legacy: ["OFF", "ON"]
     steps:
       - uses: actions/checkout@v4
       - name: Configure CMake
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DGTA_LEGACY_GL=${{ matrix.legacy }}
       - name: Build Windows EXE
         run: cmake --build build --config Release --parallel 2
       - name: Test route, settings and file names
@@ -47,13 +69,13 @@ jobs:
       - name: Verify packaged resources
         shell: pwsh
         run: |
-          $required = @("GTA_Lipetsk.exe", "assets/map.png", "assets/menu.png", "assets/font.ttf", "assets/loading.png", "radio/README.txt")
+          $required = @("GTA_Lipetsk.exe", "assets/map.png", "assets/menu.png", "assets/font.ttf", "assets/loading.png", "radio/README.txt", "Start_Low_Spec.cmd", "GPU_Diagnostic.cmd")
           foreach ($item in $required) {
             if (!(Test-Path "package/$item")) { throw "Missing $item" }
           }
       - name: Upload Windows game with resources
         uses: actions/upload-artifact@v4
         with:
-          name: GTA-Lipetsk-Windows
+          name: GTA-Lipetsk-Windows${{ matrix.legacy == 'ON' && '-Legacy-GL21' || '' }}
           path: package/
           if-no-files-found: error
