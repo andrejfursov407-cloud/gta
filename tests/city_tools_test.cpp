@@ -16,11 +16,13 @@ int main() {
     assert(city::shortestRoute(g,2,2).nodes==std::vector<int>{2});
     std::istringstream malformed("quality=19\nfps=0\nfullscreen=foo\nmouse_sensitivity=-10\nfps_counter=1\nquality=0\r\n");
     auto s=city::readSettings(malformed);
-    assert(s.quality==0 && s.fps==60 && s.fullscreen && s.mouseSensitivity==100 && s.fpsCounter);
-    s.quality=2; s.fps=30; s.fullscreen=false; s.mouseSensitivity=175;
+    assert(s.quality==0 && s.fps==60 && s.fullscreen && s.mouseSensitivity==100 && s.fpsCounter && s.audioVolume==75);
+    s.quality=2; s.fps=30; s.fullscreen=false; s.mouseSensitivity=175; s.audioVolume=25;
     std::ostringstream serial; city::writeSettings(serial,s);
     std::istringstream read(serial.str()); auto loaded=city::readSettings(read);
-    assert(loaded.quality==2 && loaded.fps==30 && !loaded.fullscreen && loaded.fpsCounter && loaded.mouseSensitivity==175);
+    assert(loaded.quality==2 && loaded.fps==30 && !loaded.fullscreen && loaded.fpsCounter && loaded.mouseSensitivity==175 && loaded.audioVolume==25);
+    std::istringstream badVolume("audio_volume=999\naudio_volume=-1\n");
+    assert(city::readSettings(badVolume).audioVolume==75);
     auto rect=city::fitMap(640,480,549,412); assert(rect.w>0 && rect.h>0 && rect.x>=0 && rect.y>=0);
     assert(city::mapContains(rect,rect.x+rect.w/2,rect.y+rect.h/2));
     assert(!city::mapContains(rect,rect.x-1,rect.y));

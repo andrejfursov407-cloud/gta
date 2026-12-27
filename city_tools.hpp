@@ -19,6 +19,7 @@ struct Settings {
     bool fullscreen = true;
     bool fpsCounter = false;
     int mouseSensitivity = 100;
+    int audioVolume = 75;
 };
 inline Settings readSettings(std::istream& input) {
     Settings s;
@@ -37,13 +38,14 @@ inline Settings readSettings(std::istream& input) {
         else if (key == "fullscreen" && (n == 0 || n == 1)) s.fullscreen = n != 0;
         else if (key == "fps_counter" && (n == 0 || n == 1)) s.fpsCounter = n != 0;
         else if (key == "mouse_sensitivity" && n >= 50 && n <= 200) s.mouseSensitivity = n;
+        else if (key == "audio_volume" && n >= 0 && n <= 100) s.audioVolume = n;
     }
     return s;
 }
 inline void writeSettings(std::ostream& out, const Settings& s) {
     out << "quality=" << s.quality << "\nfps=" << s.fps
         << "\nfullscreen=" << int(s.fullscreen) << "\nfps_counter=" << int(s.fpsCounter)
-        << "\nmouse_sensitivity=" << s.mouseSensitivity << '\n';
+        << "\nmouse_sensitivity=" << s.mouseSensitivity << "\naudio_volume=" << s.audioVolume << '\n';
 }
 struct RoadLink { int to; float length; };
 using Graph = std::vector<std::vector<RoadLink>>;
