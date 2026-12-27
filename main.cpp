@@ -10,10 +10,29 @@
 #include <string>
 #include <cmath>
 #include <cstdio>
+#include <cstdarg>
 #include <cstdlib>
 #include <algorithm>
 #include <initializer_list>
 #include <cstring>
+#include <fstream>
+#include <filesystem>
+#include <limits>
+#include "city_tools.hpp"
+#include "city_audio.hpp"
+#include "city_radio.hpp"
+#include "city_economy.hpp"
+
+#ifdef _WIN32
+// Driver hints for switchable laptop graphics; the OS/driver can still override.
+// Explicit exports work with MSVC and MinGW. No system settings are modified.
+extern "C" {
+__declspec(dllexport) unsigned long AmdPowerXpressRequestHighPerformance = 1UL;
+__declspec(dllexport) unsigned long NvOptimusEnablement = 1UL;
+}
+#endif
+#include "city_roadworks.hpp"
+#include "city_services.hpp"
 
 // ----------------------------------------------------------------------------
 //  Математика
@@ -62,12 +81,39 @@ static std::vector<Node> nodes;
 static std::vector<Edge> edges;
 static Vector2 g_lotPos{0, 0}; static int g_lotEdge = -1;   // штрафстоянка (подъезд и точка эвакуатора)
 static std::vector<int> g_edgeCnt;   // сколько мероприятий перекрыли участок дороги
-static bool EdgeBlocked(int e) { return e >= 0 && e < (int)g_edgeCnt.size() && g_edgeCnt[e] > 0; }
+static city::Roadworks g_roadworks;
+static bool g_roadworksPanel=false;
+static int g_roadworkSelected=-1;
+static bool RoadRepairBlocked(int e) {return g_roadworks.closed(e);}
+static bool EdgeBlocked(int e) { return RoadRepairBlocked(e)||(e >= 0 && e < (int)g_edgeCnt.size() && g_edgeCnt[e] > 0); }
 static bool InLot(Vector2 p, float m) { Vector2 c{(508.f - 274.5f) * 2.f, (330.f - 206.f) * 2.f}; return fabsf(p.x - c.x) < 35.f + m && fabsf(p.y - c.y) < 22.f + m; }
 static std::vector<Building> blds;
 static std::vector<Tree> trees;
 static std::vector<Dash> dashes;
 static std::vector<Pole> poles;
+struct StationPlace {Vector2 p{0,0}; float yaw=0; bool valid=false;};
+static std::array<StationPlace,city::Municipal::stationCount> g_stations;
+static city::Municipal g_cityGov;
+static city::CityServices g_cityServices;
+static bool g_servicesPanel=false;
+static int g_municipalRally=-1, g_municipalRallyGeneration=0;
+static std::string g_servicesNotice;
+static bool g_mayor=false, g_mayorPanel=false;
+static float g_transitTimer=0.f;
+static const char* STATION_NAMES[]={"АЗС 01 • Южная","АЗС 02 • Центральная","АЗС 03 • Восточная"};
+static const char* SUPPLY_NAMES[]={"Обычные поставки","Ограниченные поставки","Дефицит"};
+static const char* LEVELS[]={"Экономный","Стандарт","Повышенный"};
+static bool StationReserve(Vector2 p,float margin) {
+    for(const auto& f:g_stations) if(f.valid&&Dist(f.p,p)<19.f+margin)return true;
+    return false;
+}
+static int NearestFuelStation(Vector2 p) {
+    int best=-1;float distance=1e9f;
+    for(int i=0;i<city::Municipal::stationCount;++i)if(g_stations[i].valid){
+        float d=Dist(g_stations[i].p,p);if(d<distance){distance=d;best=i;}
+    }
+    return best;
+}
 
 static Vector2 MON;                         // центр монумента «Великой Победе»
 static const float MON_R = 7.5f;            // радиус столкновения монумента
@@ -238,6 +284,27 @@ static bool InPark(Vector2 p, float m) {   // парк возле ул. Неде
     return p.x > a.x - m && p.x < b.x + m && p.y > a.y - m && p.y < b.y + m;
 }
 
+static void BuildFuelStations() {
+    // All stations are fictional game locations chosen procedurally on game roads.
+    const std::array<Vector2,3> anchors{{M2W(285,247),M2W(400,120),M2W(473,334)}};
+    g_stations={};
+    for(int st=0;st<city::Municipal::stationCount;++st){
+        float best=1e9f;StationPlace result;
+        for(const Edge& edge:edges) {
+            if(edge.len<50.f||edge.cls>2)continue;
+            for(float q:{.20f,.35f,.50f,.65f,.80f})for(int side:{-1,1}){
+                Vector2 c=nodes[edge.a].p+edge.d*(edge.len*q)+RightOf(edge.d)*((edge.hw+17.5f)*side);
+                if(fabsf(c.x)>BX-28||fabsf(c.y)>BZ-28||InPark(c,20)||InLot(c,28)||Dist(c,MON)<64||RoadMargin(c,nullptr)<13||StationReserve(c,100))continue;
+                bool landmark=false;
+                for(int i:{1,2,3,4}) if(Dist(c,M2W(POIS[i].px,POIS[i].py))<56.f)landmark=true;
+                if(landmark)continue;
+                float score=Dist(c,anchors[st]);
+                if(score<best){best=score;result={c,atan2f(edge.d.x,edge.d.y),true};}
+            }
+        }
+        g_stations[st]=result;
+    }
+}
 static void BuildBuildings() {
     // здания-ориентиры по карте
     AddBuilding(M2W(360, 128).x, M2W(360, 128).y, 40, 70, 16, 0, C(210, 212, 222), 3);      // ТЦ «Европа»
@@ -263,10 +330,20 @@ static void BuildBuildings() {
             if (RoadMargin(s, nullptr) < 9.f || InPark(s, 6.f) || fabsf(s.x) > BX - 10 || fabsf(s.y) > BZ - 10) ok = false;
             if (Dist(s, MON) < 40.f || InLot(s, 12.f)) ok = false;
         }
-        if (!ok || !BuildingFree(nb, 6.f)) continue;
+        if (!ok || StationReserve(nb.c, nb.r+3.f) || !BuildingFree(nb, 6.f)) continue;
         static const Color pal[] = {C(214, 208, 196), C(196, 200, 206), C(224, 212, 170), C(196, 174, 152), C(172, 188, 204), C(208, 178, 164), C(226, 226, 218)};
         nb.col = kind == 2 ? C(186 + Ri(30), 140 + Ri(30), 110 + Ri(20)) : pal[Ri(7)];
         blds.push_back(nb);
+    }
+    for(const auto& st:g_stations)if(st.valid){
+        const Vector2 forward=Fwd(st.yaw), right=RightOf(forward);
+        const auto solid=[&](float x,float z,float w,float d,float h){
+            Vector2 q=st.p+right*x+forward*z;
+            AddBuilding(q.x,q.y,w,d,h,st.yaw,C(0,0,0),98);
+        };
+        solid(0,-11.2f,14.f,4.8f,3.3f);
+        for(int x:{-1,1})for(int z:{-1,1})solid(x*8.6f,z*6.6f,.38f,.38f,4.2f);
+        for(int i:{-1,0,1})solid(i*6.f,0.f,.92f,1.28f,2.f);
     }
 }
 
@@ -279,7 +356,7 @@ static void BuildTrees() {
             for (int side = -1; side <= 1; side += 2) {
                 if (Rf() < 0.35f) continue;
                 Vector2 p = a + e.d * s + RightOf(e.d) * ((e.hw + 5.6f) * (float)side);
-                if (PointInAnyBuilding(p, 1.5f) || fabsf(p.x) > BX || fabsf(p.y) > BZ || InLot(p, 6.f)) continue;
+                if (PointInAnyBuilding(p, 1.5f) || fabsf(p.x) > BX || fabsf(p.y) > BZ || InLot(p, 6.f) || StationReserve(p, 4.f)) continue;
                 trees.push_back(Tree{p, Rr(5.f, 8.f), Ri(3) == 0 ? 1 : 0});
             }
         }
@@ -288,13 +365,13 @@ static void BuildTrees() {
     Vector2 pa = M2W(55, 35), pb = M2W(232, 128);
     for (int i = 0; i < 700 && trees.size() < 1500; i++) {
         Vector2 p{Rr(pa.x, pb.x), Rr(pa.y, pb.y)};
-        if (RoadMargin(p, nullptr) < 4.f) continue;
+        if (RoadMargin(p, nullptr) < 4.f || StationReserve(p,4.f)) continue;
         trees.push_back(Tree{p, Rr(6.f, 10.f), Ri(3) == 0 ? 1 : 0});
     }
     // дворы
     for (int i = 0; i < 4000 && trees.size() < 1500; i++) {
         Vector2 p{Rr(-BX + 8, BX - 8), Rr(-BZ + 8, BZ - 8)};
-        if (RoadMargin(p, nullptr) < 8.f || PointInAnyBuilding(p, 2.f) || Dist(p, MON) < 35.f || InLot(p, 6.f)) continue;
+        if (RoadMargin(p, nullptr) < 8.f || PointInAnyBuilding(p, 2.f) || Dist(p, MON) < 35.f || InLot(p, 6.f) || StationReserve(p, 4.f)) continue;
         trees.push_back(Tree{p, Rr(4.f, 8.f), Ri(4) == 0 ? 1 : 0});
     }
 }
@@ -313,7 +390,7 @@ static const CarType CT[11] = {
 enum { M_PARK = 0, M_TRAFFIC = 1, M_PLAYER = 2, M_CHASE = 3, M_EMERG = 4 };
 struct Car {
     int type = 0; Vector2 p{0, 0}; float yaw = 0, speed = 0, steer = 0; int mode = M_PARK; Color col{200, 200, 200, 255};
-    float hp = 100; int from = 0, to = 0; float lane = 3; float stuck = 0, wheel = 0, flash = 0, directT = 0, bump = 0; bool honk = false;
+    float hp = 100; float fuel = 30.f, lastRefuel = -1000.f; bool fuelWarned = false; int from = 0, to = 0; float lane = 3; float stuck = 0, wheel = 0, flash = 0, directT = 0, bump = 0; bool honk = false;
     Vector2 dest{0, 0}; std::vector<float> route; float routeT = 0, work = 0, shootT = 0, wreckT = 0; int targetPed = -1, destKind = 0; bool dead = false, hold = false; int evt = -1; float lift = 0; int carrying = -1, tow = -1; bool pull = false, violator = false, impound = false, serviced = false, jobCar = false, callTow = false; int doc = -1;
 };
 enum { P_WALK = 0, P_FLEE = 1, P_DOWN = 2, P_DEAD = 3, P_EVENT = 4 };
@@ -328,6 +405,7 @@ struct Player {
     int car = -1; float punchT = 0, crimeCd = 0, bustT = 0, regenT = 0, hurtFlash = 0, armor = 0; int kills = 0;
 };
 
+static float TankCapacity(const Car& c){return c.type==4||c.type==6||c.type==7||c.type==10?75.f:50.f;}
 static std::vector<Car> cars;
 static std::vector<Ped> peds;
 static std::vector<Pickup> picks;
@@ -441,8 +519,25 @@ static float g_yaw = 0;
 static const Color FOG = {206, 219, 236, 255};
 static Vector2 g_cam2{0, 0}, g_camF{0, 1};
 static Texture2D g_menuTex, g_loadTex, g_mapTex, g_menuBlur, g_loadBlur, g_facade;
+static Texture2D g_facadeBrick, g_facadeOffice, g_texAsphalt, g_texPaving, g_texGrass, g_texContact, g_texCloud;
 static Font g_font;
 
+static city::Settings g_settings;
+static city::audio::CityAudio g_audio;
+static city::radio::Radio g_radio;
+static int g_quality = 0;    // low / balanced / high
+static int g_weather = 0;    // clear / overcast / rain (visual only)
+static float g_weatherMix = 0.f, g_rainMix = 0.f;
+static const char* QUALITY_NAMES[] = {"Низкая", "Средняя", "Высокая"};
+static const char* WEATHER_NAMES[] = {"Ясно", "Облачно", "Дождь"};
+static float DetailScale() { return city::detailScale(g_quality); }
+static bool SaveSettings() {
+    std::ofstream out("lipetsk-settings.ini", std::ios::trunc);
+    if (!out) return false;
+    city::writeSettings(out, g_settings);
+    out.flush();
+    return bool(out);
+}
 static bool g_shaderOn = false, g_shadowPass = false;   // шейдерное освещение включено / идёт проход теней
 static float g_night = 0.f;                              // 0 — день, 1 — ночь
 static float g_clockOff = 0.f;                           // сдвиг игровых часов (клавиша T)
@@ -450,11 +545,12 @@ static bool g_lightsOn = false, g_kasko = false;         // мигалки сл�
 static float g_osago = 0.f;                              // сколько секунд ещё действует ОСАГО
 static int g_ownCar = -1;                                // последняя машина игрока (для эвакуации)
 static void CycleQuality();
+static void LoadFancyAssets();
 enum { MT_EMIS = 1, MT_GLASS = 2, MT_PAINT = 3, MT_WALK = 6, MT_ASPH = 7, MT_GRASS = 8, MT_FOL = 9, MT_METAL = 10 };   // материал кодируется в альфе вершины
 static inline Color Mt(Color c, int code) { c.a = (unsigned char)(255 - code); return c; }
 static inline float hash01(int i) { unsigned x = (unsigned)i * 2654435761u; x ^= x >> 15; x *= 2246822519u; x ^= x >> 13; return (float)(x & 0xFFFF) / 65535.f; }
 static inline float ShadeN(float nx, float nz) { if (g_shaderOn) return 1.f; return 0.74f + 0.26f * (nx * 0.6f + nz * 0.8f); }
-static Color Fogged(Color c, float d) { if (g_shaderOn) return c; float t = Cl((d - 170.f) / 260.f, 0.f, 1.f); return t <= 0 ? c : Mix(c, FOG, t); }
+static Color Fogged(Color c, float d) { if (g_shaderOn) return c; float t = Cl((d - (g_quality==0?105.f:170.f)) / (g_quality==0?110.f:260.f), 0.f, 1.f); return t <= 0 ? c : Mix(c, FOG, t); }
 
 static void CubeS(float w, float h, float d, Color c) {
     float x = w * 0.5f, y = h * 0.5f, z = d * 0.5f, cg = cosf(g_yaw), sg = sinf(g_yaw);
@@ -481,14 +577,72 @@ static void Part(float x, float y, float z, float w, float h, float d, Color c) 
 static void PartR(float x, float y, float z, float rx, float w, float h, float d, Color c) {   // деталь, повёрнутая вокруг оси X
     rlPushMatrix(); rlTranslatef(x, y, z); rlRotatef(rx, 1, 0, 0); CubeS(w, h, d, c); rlPopMatrix();
 }
+// Flat textured world surfaces avoid thousands of geometry tiles. Repeated UVs
+// remain in metres; the road length and physics geometry do not change.
+static void GroundQuad(float x, float y, float z, float yaw, float w, float d, Texture2D texture, float repeat, Color color, bool continuousUV = false) {
+    float ax = w * 0.5f, az = d * 0.5f;
+    float cs = cosf(yaw), sn = sinf(yaw);
+    rlSetTexture(texture.id?texture.id:rlGetTextureIdDefault());
+    rlBegin(RL_QUADS);
+    rlColor4ub(color.r, color.g, color.b, color.a);
+    const Vector2 corners[] = {{-ax,-az},{-ax,az},{ax,az},{ax,-az}};
+    for (Vector2 local : corners) {
+        float wx=x+local.x*cs+local.y*sn, wz=z-local.x*sn+local.y*cs;
+        float u = continuousUV ? wx/repeat : (local.x+ax)/repeat;
+        float v = continuousUV ? wz/repeat : (local.y+az)*((w/repeat)/d);
+        // For scenery tiling use world coordinates; for the shadow use a single UV quad.
+        rlTexCoord2f(u,v);
+        rlVertex3f(wx,y,wz);
+    }
+    rlEnd(); rlSetTexture(0);
+}
+static void GroundSurface(float x, float y, float z, float yaw, float w, float h, float d, Color color, Texture2D texture, float repeat) {
+    if (g_quality == 0) {
+        // One top quad rather than all six sides of a flat road/ground box.
+        GroundQuad(x,y+h*.5f+.001f,z,yaw,w,d,Texture2D{},repeat,color,true);
+        return;
+    }
+    if (!texture.id) {BoxW(x,y,z,yaw,w,h,d,color);return;}
+    GroundQuad(x,y+h*0.5f+0.001f,z,yaw,w,d,texture,repeat,color,true);
+}
+static void ContactShadow(float x,float z,float yaw,float w,float d,float opacity=1.f) {
+    if (g_shadowPass || g_quality==0 || !g_texContact.id) return;
+    opacity *= (1.f - 0.38f*g_weatherMix);
+    GroundQuad(x,0.158f,z,yaw,w,d,g_texContact,w,C(0,0,0,(int)Cl(90.f*opacity,0.f,120.f)));
+}
+// Curved, low-poly volume in local coordinates for small nearby meshes.
+static void Ellipsoid(float x,float y,float z,float w,float h,float d,Color c,int rings=6,int slices=10) {
+    rlPushMatrix(); rlTranslatef(x,y,z); rlScalef(w*0.5f,h*0.5f,d*0.5f);
+    DrawSphereEx(Vector3{0,0,0},1.f,rings,slices,c);
+    rlPopMatrix();
+}
+static void BevelPart(float x,float y,float z,float w,float h,float d,Color color,float bevel) {
+    // Chamfered body from two octagons, a shoulder band and a top plate.
+    if(g_quality==0 || g_shadowPass || h<0.10f) { Part(x,y,z,w,h,d,color); return; }
+    float hx=w*0.5f,hz=d*0.5f,hy=h*0.5f,b=std::min(bevel,std::min(hx,hz)*0.4f);
+    const Vector2 ring[]={{-hx+b,-hz},{hx-b,-hz},{hx,-hz+b},{hx,hz-b},{hx-b,hz},{-hx+b,hz},{-hx,hz-b},{-hx,-hz+b}};
+    auto pt=[&](int i,float yy,float scale) {
+        rlVertex3f(x+ring[i%8].x*scale,y+yy,z+ring[i%8].y*scale);
+    };
+    float shoulder=hy-std::min(h*0.20f,b*0.50f);
+    rlBegin(RL_QUADS); rlColor4ub(color.r,color.g,color.b,color.a);
+    for(int i=0;i<8;i++){pt(i,-hy,1.f);pt(i,shoulder,1.f);pt(i+1,shoulder,1.f);pt(i+1,-hy,1.f);}
+    for(int i=0;i<8;i++){pt(i,shoulder,1.f);pt(i,hy,.91f);pt(i+1,hy,.91f);pt(i+1,shoulder,1.f);}
+    rlEnd(); rlBegin(RL_TRIANGLES); rlColor4ub(color.r,color.g,color.b,color.a);
+    for(int i=0;i<8;i++){rlVertex3f(x,y+hy,z);pt(i+1,hy,.91f);pt(i,hy,.91f);}
+    rlEnd();
+}
 static bool Visible(Vector2 p, float r) {
     if (g_shadowPass) return true;
     Vector2 d = p - g_cam2; float dist = Len(d);
     if (dist < r + 6.f) return true;
-    return Dot(d, g_camF) / dist > -0.2f;
+    // On the oldest GPUs avoid issuing calls for scenery outside a conservative
+    // horizontal view cone. The radius allowance keeps large blocks from popping.
+    return Dot(d,g_camF)/dist > (g_quality==0 ? .25f-r/dist : -.2f);
 }
 
 static void DrawBuilding(const Building& b, float dist) {
+    if(b.kind==98)return; // fuel-station collision geometry is drawn separately
     if (b.kind >= 100) {      // барьер оцепления
         rlPushMatrix(); rlTranslatef(b.c.x, 0, b.c.y); rlRotatef(b.yaw * RAD2DEG, 0, 1, 0); g_yaw = b.yaw;
         Part(0, 0.55f, 0, b.w, 1.1f, b.d, C(236, 236, 238)); Part(0, 0.9f, 0, b.w * 1.01f, 0.28f, b.d * 1.2f, C(212, 44, 44)); rlPopMatrix(); return;
@@ -498,8 +652,17 @@ static void DrawBuilding(const Building& b, float dist) {
     float x = b.w * 0.5f, z = b.d * 0.5f, h = b.h;
     float cg = cosf(g_yaw), sg = sinf(g_yaw);
     float spx = ShadeN(cg, -sg), snx = ShadeN(-cg, sg), spz = ShadeN(sg, cg), snz = ShadeN(-sg, -cg);
-    float uw = b.w / 6.f, ud = b.d / 6.f, v = h / 6.f;
-    rlSetTexture(g_facade.id);
+    float period = (b.kind==2 ? 5.f : 6.f);
+    float uw = b.w / period, ud = b.d / period, v = h / 6.f;
+    Texture2D facade = g_facade;
+    if(g_quality>0 && !g_shadowPass) {
+        float variation=hash01((int)(b.c.x*13+b.c.y*7));
+        if((b.kind==2 || (b.kind<2 && variation>.60f)) && g_facadeBrick.id) {
+            facade=g_facadeBrick;
+            if(b.kind<2) col=Mix(col,C(160,102,72),.68f);
+        } else if(b.kind==3 && g_facadeOffice.id) facade=g_facadeOffice;
+    }
+    rlSetTexture(facade.id);
     rlBegin(RL_QUADS);
     auto Side = [&](float s, float x0, float z0, float x1, float z1, float u) {
         rlColor4ub((unsigned char)(col.r * s), (unsigned char)(col.g * s), (unsigned char)(col.b * s), 255);
@@ -515,7 +678,7 @@ static void DrawBuilding(const Building& b, float dist) {
     rlEnd();
     rlSetTexture(0);
     Part(0, h + 0.25f, 0, b.w + 0.5f, 0.5f, b.d + 0.5f, Fogged(C(96, 96, 100), dist));
-    if (b.kind <= 2 && dist < 120.f) {
+    if (b.kind <= 2 && dist < (g_quality==0?35.f:120.f*DetailScale())) {
         Color dk = C(70, 72, 78), cn = C(176, 174, 168);
         Part(0, h + 0.75f, z + 0.1f, b.w + 0.7f, 0.6f, 0.18f, cn); Part(0, h + 0.75f, -z - 0.1f, b.w + 0.7f, 0.6f, 0.18f, cn);
         Part(x + 0.1f, h + 0.75f, 0, 0.18f, 0.6f, b.d + 0.7f, cn); Part(-x - 0.1f, h + 0.75f, 0, 0.18f, 0.6f, b.d + 0.7f, cn);
@@ -523,12 +686,56 @@ static void DrawBuilding(const Building& b, float dist) {
         for (int k = 0; k < 3; k++) Part(sinf(seed + k * 2.1f) * x * 0.5f, h + 1.1f, cosf(seed * 1.3f + k) * z * 0.6f, 1.4f, 0.9f, 1.2f, Mt(C(150, 152, 158), MT_METAL));
         Part(x * 0.3f, h + 2.6f, z * 0.2f, 0.08f, 3.f, 0.08f, dk);
         if (b.kind <= 1) { Part(0, 1.2f, z + 0.06f, 1.7f, 2.4f, 0.1f, C(60, 50, 44)); Part(0, 2.6f, z + 0.6f, 2.8f, 0.14f, 1.3f, cn); }
-        if (b.kind == 0 && dist < 80.f) {
+        if (b.kind == 0 && g_quality>0 && dist < 80.f * DetailScale()) {
             int floors = (int)(h / 3.f);
             for (int f = 1; f < floors; f += 2) for (float zz = -z + 3.f; zz < z - 2.f; zz += 6.f) {
                 Part(x + 0.5f, f * 3.f + 0.1f, zz, 1.0f, 0.12f, 2.6f, cn);
                 Part(x + 1.0f, f * 3.f + 0.65f, zz, 0.05f, 1.0f, 2.6f, Mt(C(96, 100, 110), MT_METAL));
             }
+        }
+    }
+    if (g_quality > 0 && !g_shadowPass && b.kind <= 3 && dist < (g_quality==2 ? 82.f : 55.f)) {
+        Color stone=Mix(b.col,C(115,120,125),.32f), trim=Mix(b.col,C(240,239,231),.42f);
+        Part(0,.35f,0,b.w+.12f,.70f,b.d+.12f,stone);
+        // Raised horizontal concrete sills and parapet trim; only near buildings.
+        for(float floor=3.f;floor<h-.7f;floor+=3.f) {
+            Part(0,floor-.13f,z+.08f,b.w+.08f,.18f,.15f,trim);
+            Part(0,floor-.13f,-z-.08f,b.w+.08f,.18f,.15f,trim);
+            if(g_quality==2) {
+                Part(x+.08f,floor-.13f,0,.15f,.18f,b.d,trim);
+                Part(-x-.08f,floor-.13f,0,.15f,.18f,b.d,trim);
+            }
+        }
+        if (b.kind<3 && dist<48.f && g_quality==2) {
+            // Concrete shopfront bays, weathered lintels and rainwater pipes.
+            Color plinth=Mix(stone,C(80,77,69),.5f);
+            Color frame=Mt(C(72,73,64),MT_METAL);
+            for (float xx=-x+2.4f; xx<x-1.6f; xx+=4.5f) {
+                if (b.kind==2) {
+                    Part(xx,1.58f,z+.14f,3.8f,2.4f,.13f,plinth);
+                    Part(xx,1.65f,z+.23f,3.44f,2.0f,.07f,Mt(C(35,42,42),MT_GLASS));
+                    Part(xx,1.65f,z+.28f,.07f,2.06f,.08f,frame);
+                    Part(xx,2.7f,z+.31f,3.72f,.24f,.27f,trim);
+                } else {
+                    Part(xx,1.52f,z+.11f,3.15f,.12f,.29f,trim);
+                    // Ornamental metal grille under the ground-floor window.
+                    Part(xx,1.19f,z+.23f,1.45f,.65f,.04f,plinth);
+                    for(int i=-5;i<=5;i++)
+                        Part(xx+i*.12f,1.19f,z+.27f,.025f,.62f,.04f,frame);
+                }
+            }
+            Part(-x+.19f,h*.5f,z+.12f,.11f,h,.12f,frame);
+            Part(x-.19f,h*.5f,-z-.12f,.11f,h,.12f,frame);
+            for(float q=3.f;q<h;q+=3.f)
+                Part(-x+.19f,q,z+.16f,.18f,.12f,.18f,trim);
+        }
+        if(b.kind<=2) {
+            Color door=Mt(C(59,73,82),MT_GLASS);
+            Part(0,1.15f,z+.09f,1.95f,2.3f,.14f,stone);
+            Part(0,1.16f,z+.18f,1.40f,2.05f,.12f,door);
+            Part(-.08f,1.06f,z+.26f,.032f,.13f,.06f,Mt(C(214,211,197),MT_METAL));
+            Part(0,.11f,z+.55f,2.24f,.22f,1.02f,stone);
+            Part(0,2.55f,z+.62f,2.65f,.14f,1.7f,trim);
         }
     }
     if (b.kind == 4) {   // храм: купола и колокольня
@@ -543,16 +750,64 @@ static void DrawBuilding(const Building& b, float dist) {
 }
 
 static void DrawHuman(Vector3 pos, float yaw, float anim, float lie, float punch, Color shirt, Color pants, Color skin, Color hair, Color jacket, bool hasJacket, bool phone = false, int wk = -1) {
+    bool smooth = g_quality > 0 && !g_shadowPass &&
+                  Dist(Vector2{pos.x,pos.z},g_cam2) < (g_quality==2 ? 35.f : 20.f);
+    if (smooth && lie <= 0.01f) ContactShadow(pos.x,pos.z,yaw,0.95f,0.95f);
     rlPushMatrix(); rlTranslatef(pos.x, pos.y, pos.z); rlRotatef(yaw * RAD2DEG, 0, 1, 0); g_yaw = yaw;
     if (lie > 0) { rlTranslatef(0, 0.25f * lie, 0); rlRotatef(-88.f * lie, 1, 0, 0); }
     float sw = sinf(anim) * 34.f;
-    for (int s = -1; s <= 1; s += 2) {
-        rlPushMatrix(); rlTranslatef(0.13f * s, 0.88f, 0); rlRotatef(sw * s, 1, 0, 0); rlTranslatef(0, -0.42f, 0); CubeS(0.2f, 0.84f, 0.22f, pants); Part(0, -0.40f, 0.05f, 0.21f, 0.12f, 0.32f, C(24, 24, 26)); rlPopMatrix();
+    if(g_quality==0&&!hasJacket&&wk<0&&!phone&&lie<.01f&&punch<.01f&&Dist({pos.x,pos.z},g_cam2)>25.f) {
+        Part(0,1.18f,0,.49f,.65f,.29f,shirt);
+        Part(0,1.65f,0,.24f,.31f,.24f,skin);
+        for(int k:{-1,1})PartR(k*.13f,.46f,0,sw*k,.20f,.83f,.22f,pants);
+        rlPopMatrix();return;
     }
-    Part(0, 1.19f, 0, 0.52f, 0.62f, 0.28f, hasJacket ? jacket : shirt);
-    if (hasJacket) Part(0, 1.2f, 0.145f, 0.2f, 0.4f, 0.02f, shirt);
-    Part(0, 1.65f, 0, 0.26f, 0.28f, 0.26f, skin);
-    Part(0, 1.82f, -0.01f, 0.28f, 0.1f, 0.29f, hair);
+    for (int s = -1; s <= 1; s += 2) {
+        rlPushMatrix(); rlTranslatef(0.13f*s,0.88f,0); rlRotatef(sw*s,1,0,0);
+        if(smooth) {
+            DrawCylinderEx({0,-.43f,0},{0,-.045f,0},.083f,.115f,8,pants);
+            rlTranslatef(0,-.43f,0); rlRotatef(std::max(0.f,-sw*s)*.45f,1,0,0);
+            DrawCylinderEx({0,-.37f,0},{0,.01f,0},.063f,.084f,8,pants);
+            Ellipsoid(0,-.38f,.06f,.19f,.15f,.34f,C(33,34,36));
+            Part(0,-.43f,.07f,.17f,.035f,.25f,C(99,98,94));
+        } else { rlTranslatef(0,-.42f,0); CubeS(.2f,.84f,.22f,pants); Part(0,-.40f,.05f,.21f,.12f,.32f,C(24,24,26)); }
+        rlPopMatrix();
+    }
+    Color coat=hasJacket?jacket:shirt;
+    if(smooth) {
+        Ellipsoid(0,1.17f,0,.46f,.61f,.31f,coat,7,12);
+        Ellipsoid(0,1.32f,0,.49f,.31f,.30f,coat,7,12);
+        // Jacket hem, back yoke seam, collar and softly shaded waist.
+        Color seam=Mix(coat,C(36,32,28),.25f);
+        Ellipsoid(0,.96f,0,.43f,.15f,.29f,seam);
+        if(hasJacket) {
+            Part(0,1.29f,-.155f,.27f,.014f,.012f,seam);
+            Part(0,1.12f,-.147f,.012f,.28f,.011f,seam);
+            Ellipsoid(0,1.46f,0,.21f,.12f,.22f,seam);
+        }
+        if(hasJacket) {
+            Part(0,1.25f,.148f,.13f,.41f,.022f,shirt);
+            Part(-.079f,1.25f,.161f,.018f,.37f,.012f, Mix(jacket,C(190,190,184),.25f));
+            Part(.079f,1.25f,.161f,.018f,.37f,.012f, Mix(jacket,C(190,190,184),.25f));
+        }
+        Part(0,0.92f,0,.40f,.10f,.26f,Mix(pants,C(30,31,34),.22f));
+        DrawCylinder({0,1.40f,0},.08f,.075f,.13f,9,skin);
+        Ellipsoid(0,1.65f,.004f,.245f,.302f,.242f,skin,8,12);
+        Ellipsoid(0,1.762f,-.025f,.255f,.137f,.249f,hair,6,12);
+        Ellipsoid(0,1.678f,-.103f,.215f,.22f,.086f,hair,6,10);
+        for(int side=-1;side<=1;side+=2) {
+            Ellipsoid(side*.122f,1.64f,.005f,.045f,.084f,.052f,skin);
+            Ellipsoid(side*.048f,1.68f,.112f,.035f,.022f,.015f,C(33,43,51),4,7);
+            Part(side*.048f,1.705f,.108f,.041f,.012f,.02f,hair);
+        }
+        Ellipsoid(0,1.64f,.127f,.03f,.065f,.045f,skin);
+        Part(0,1.592f,.109f,.052f,.009f,.019f,C(129,76,66));
+    } else {
+        Part(0,1.19f,0,.52f,.62f,.28f,coat);
+        if(hasJacket) Part(0,1.2f,.145f,.2f,.4f,.02f,shirt);
+        Part(0,1.65f,0,.26f,.28f,.26f,skin);
+        Part(0,1.82f,-.01f,.28f,.1f,.29f,hair);
+    }
     for (int s = -1; s <= 1; s += 2) {
         float a = -sw * s;
         float glen = 0;
@@ -560,7 +815,13 @@ static void DrawHuman(Vector3 pos, float yaw, float anim, float lie, float punch
         if (s == 1 && punch > 0) a = -95.f * sinf(punch * PI);
         else if (s == 1 && phone) a = -100.f;
         else if (s == 1 && glen > 0) a = -88.f;
-        rlPushMatrix(); rlTranslatef(0.35f * s, 1.45f, 0); rlRotatef(a, 1, 0, 0); rlTranslatef(0, -0.28f, 0); CubeS(0.14f, 0.58f, 0.16f, hasJacket ? jacket : shirt);
+        rlPushMatrix(); rlTranslatef((smooth ? .26f : .35f)*s,1.43f,0); rlRotatef(a,1,0,0); rlTranslatef(0,-.28f,0);
+        if(smooth) {
+            Ellipsoid(0,.25f,0,.18f,.21f,.18f,coat);
+            DrawCylinderEx({0,-.23f,0},{0,.24f,0},.062f,.085f,8,coat);
+            Part(0,-.22f,0,.134f,.055f,.14f,Mix(coat,C(20,25,32),.25f));
+            Ellipsoid(0,-.31f,.012f,.13f,.17f,.14f,skin);
+        } else CubeS(.14f,.58f,.16f,coat);
         if (s == 1 && phone) Part(0, -0.3f, 0.07f, 0.09f, 0.17f, 0.02f, C(18, 18, 22));
         else if (s == 1 && glen > 0) Part(0, -0.29f - glen * 0.5f + 0.12f, 0, 0.08f, glen, 0.1f, C(30, 30, 34));
         rlPopMatrix();
@@ -579,7 +840,19 @@ static void Wheel(float x, float z, float r, float wd, bool detail) {
 static void DrawCar(const Car& c, float dist, double t) {
     const CarType& T = CT[c.type];
     Color paint = Mt(Fogged(c.dead ? C(30, 30, 32) : c.col, dist), MT_PAINT);
-    bool det = dist < 85.f;
+    bool det = dist < (g_quality==0 ? 19.f : 85.f*DetailScale());
+    if(g_quality==0 && dist>48.f) {
+        float L=T.L,W=T.W,H=T.H;
+        rlPushMatrix();rlTranslatef(c.p.x,.1f+c.lift,c.p.y);rlRotatef(c.yaw*RAD2DEG,0,1,0);g_yaw=c.yaw;
+        Part(0,.35f+H*.22f,0,W,H*.44f,L,paint);
+        bool tall=c.type==4||c.type==6||c.type==7||c.type==8||c.type==10;
+        Part(0,.35f+H*.63f,-L*.04f,W*.85f,H*.38f,L*(tall?.72f:.48f),C(35,47,56));
+        for(int sx:{-1,1})for(int sz:{-1,1})Part(sx*W*.43f,.27f,sz*L*.33f,.24f,.52f,.52f,C(30,29,30));
+        if(IsPol(c.type)||c.type==6||c.type==7||c.type==8)
+            Part(0,.40f+H*.85f,0,W*.52f,.13f,.24f,Mt(C(55,105,202),MT_EMIS));
+        rlPopMatrix();return;
+    }
+    if (c.lift < .15f && dist < 90.f*DetailScale()) ContactShadow(c.p.x,c.p.y,c.yaw,T.W*1.35f,T.L*1.15f,1.f);
     rlPushMatrix(); rlTranslatef(c.p.x, 0.1f + c.lift, c.p.y); rlRotatef(c.yaw * RAD2DEG, 0, 1, 0); g_yaw = c.yaw;
     float L = T.L, W = T.W, H = T.H;
     Color glass = Mt(C(26, 38, 52), MT_GLASS), dark = C(28, 28, 32), chrome = Mt(C(186, 188, 194), MT_METAL);
@@ -592,7 +865,7 @@ static void DrawCar(const Car& c, float dist, double t) {
     bool flash = fmod(t * (c.mode == M_EMERG || c.mode == M_CHASE || (c.mode == M_PLAYER && g_lightsOn) ? 6.0 : 2.0), 1.0) < 0.5 && !c.dead;
     float by = 0.3f;
     if (van) {
-        Part(0, by + H * 0.4f, 0, W, H * 0.76f, L, paint);
+        BevelPart(0,by+H*.4f,0,W,H*.76f,L,paint,.105f);
         Part(0, by + H * 0.04f, 0, W * 0.98f, 0.18f, L * 1.01f, dark);
         for (int sx = -1; sx <= 1; sx += 2) Part(sx * (W * 0.5f + 0.006f), by + H * 0.58f, -L * 0.06f, 0.012f, H * 0.28f, L * 0.52f, glass);
         PartR(0, by + H * 0.6f, L * 0.5f + 0.02f, -14.f, W * 0.9f, H * 0.3f, 0.04f, glass);
@@ -615,9 +888,9 @@ static void DrawCar(const Car& c, float dist, double t) {
         bool suv = (c.type == 5 || c.type == 9);
         float hb = H * 0.42f, hc = H * 0.40f;
         float cl = L * (suv ? 0.56f : 0.42f), cz = -L * 0.06f;
-        Part(0, by + hb * 0.5f, 0, W, hb, L, paint);
+        BevelPart(0,by+hb*.5f,0,W,hb,L,paint,.18f);
         Part(0, by + 0.1f, 0, W * 0.99f, 0.16f, L * 1.01f, dark);
-        Part(0, by + hb + hc * 0.5f, cz, W * 0.9f, hc, cl, glass);
+        BevelPart(0,by+hb+hc*.5f,cz,W*.9f,hc,cl,glass,.095f);
         PartR(0, by + hb + hc * 0.5f, cz + cl * 0.5f + hc * 0.31f, -32.f, W * 0.9f, hc * 1.12f, 0.05f, glass);
         PartR(0, by + hb + hc * 0.5f, cz - cl * 0.5f - hc * 0.28f, 28.f, W * 0.9f, hc * 1.1f, 0.05f, glass);
         Part(0, by + hb + hc + 0.03f, cz, W * 0.9f, 0.07f, cl + hc * 0.35f, paint);
@@ -634,6 +907,29 @@ static void DrawCar(const Car& c, float dist, double t) {
         }
         Part(0, by + 0.34f, L * 0.5f + 0.035f, W * 0.98f, 0.22f, 0.12f, dark); Part(0, by + 0.34f, -L * 0.5f - 0.035f, W * 0.98f, 0.22f, 0.12f, dark);
     }
+    if(det && g_quality>0 && !g_shadowPass && dist<40.f) {
+        float y = by+H*.19f;
+        Part(0,y+.045f,L*.5f+.045f,W*.40f,.16f,.045f, dark);
+        for(int n=-2;n<=2;n++) Part(n*.064f*W,y+.045f,L*.5f+.072f,.016f,.12f,.018f,chrome);
+        for(int side=-1;side<=1;side+=2) {
+            Part(side*(W*.46f+.06f),by+H*.65f,L*.16f,.19f,.14f,.26f,paint);
+            Part(side*(W*.46f+.11f),by+H*.65f,L*.16f-.125f,.12f,.08f,.019f,glass);
+        }
+    }
+    if (g_quality>0 && !g_shadowPass && det && dist<45.f && !van && !tow) {
+        float bodyY=by+H*.40f;
+        Color seam=Mix(c.col,C(35,33,31),.65f), rubber=C(28,27,25);
+        Part(0,bodyY+.012f,L*.37f,W*.78f,.013f,.02f,seam); // bonnet shutline
+        Part(0,bodyY+.012f,-L*.38f,W*.78f,.013f,.02f,seam);
+        Part(0,by+H*.23f,-L*.5f-.049f,W*.47f,.055f,.025f,chrome);
+        for(int side:{-1,1}) {
+            float x=side*(W*.5f+.009f);
+            Part(x,by+H*.31f,-L*.14f,.014f,.045f,L*.21f,rubber);
+            Part(x,by+H*.35f,L*.055f,.026f,.045f,.17f,chrome);
+            Part(x,by+H*.35f,-L*.24f,.026f,.045f,.17f,chrome);
+            Part(side*W*.39f,by+.14f,-L*.51f,.12f,.075f,.13f,C(66,63,59));
+        }
+    }
     float ly = by + (van ? H * 0.2f : H * 0.2f);
     Color hl = Mt(C(255, 246, 205), MT_EMIS), tl = Mt(C(205, 26, 26), MT_EMIS);
     Part(-W * 0.34f, ly, L * 0.5f + 0.012f, 0.34f, 0.17f, 0.05f, hl); Part(W * 0.34f, ly, L * 0.5f + 0.012f, 0.34f, 0.17f, 0.05f, hl);
@@ -646,15 +942,28 @@ static void DrawCar(const Car& c, float dist, double t) {
 }
 
 static void DrawTree(const Tree& t, float dist) {
-    bool det = dist < 75.f;
+    bool det = g_quality>0 && dist < 75.f*DetailScale();
     Color trunk = Fogged(C(92, 66, 44), dist);
     if (t.kind == 0) {
         Color g1 = Mt(Fogged(C(70, 130, 60), dist), MT_FOL), g2 = Mt(Fogged(C(92, 152, 70), dist), MT_FOL), g3 = Mt(Fogged(C(58, 112, 52), dist), MT_FOL);
         if (det) {
-            DrawCylinder(Vector3{t.p.x, 0.f, t.p.y}, 0.16f, 0.27f, t.h * 0.52f, 7, trunk);
+            bool detailed = g_quality>0 && !g_shadowPass && dist<(g_quality==2 ? 55.f : 32.f);
+            if(detailed) ContactShadow(t.p.x,t.p.y,0,t.h*.95f,t.h*.95f,.65f);
+            DrawCylinder(Vector3{t.p.x, 0.f, t.p.y}, 0.16f, 0.27f, t.h * 0.52f, detailed?10:7, trunk);
             DrawSphereEx(Vector3{t.p.x, t.h * 0.62f, t.p.y}, t.h * 0.30f, 5, 7, g1);
             DrawSphereEx(Vector3{t.p.x + t.h * 0.13f, t.h * 0.78f, t.p.y + t.h * 0.05f}, t.h * 0.22f, 5, 6, g2);
             DrawSphereEx(Vector3{t.p.x - t.h * 0.11f, t.h * 0.72f, t.p.y - t.h * 0.1f}, t.h * 0.2f, 5, 6, g3);
+            if(detailed) {
+                int seed=(int)(t.p.x*19.f+t.p.y*31.f);
+                int clusters=g_quality==2?7:4;
+                for(int i=0;i<clusters;i++) {
+                    float ang=hash01(seed+i*73)*2*PI, r=t.h*(.10f+.13f*hash01(seed+i*31+1));
+                    Vector3 cl{t.p.x+cosf(ang)*r,t.h*(.55f+hash01(seed+i*37+2)*.24f),t.p.y+sinf(ang)*r};
+                    float size=t.h*(.12f+hash01(seed+i*43+3)*.07f);
+                    DrawSphereEx(cl,size,6,9,(i%3==0)?g1:(i%3==1?g2:g3));
+                    if(i<3) DrawCylinderEx({t.p.x,t.h*.36f,t.p.y},{cl.x,cl.y-.15f,cl.z},.11f,.038f,6,trunk);
+                }
+            }
         } else {
             BoxW(t.p.x, t.h * 0.2f, t.p.y, 0, 0.4f, t.h * 0.4f, 0.4f, trunk);
             BoxW(t.p.x, t.h * 0.58f, t.p.y, 0.6f, t.h * 0.5f, t.h * 0.46f, t.h * 0.5f, g1);
@@ -690,14 +999,96 @@ static std::string Ell(const std::string& s, float maxW, float fs);
 // ----------------------------------------------------------------------------
 //  Состояние игры
 // ----------------------------------------------------------------------------
-enum Scene { SC_LOADING, SC_MENU, SC_CONTROLS, SC_PLAY, SC_WASTED, SC_BUSTED };
+enum Scene { SC_LOADING, SC_MENU, SC_CONTROLS, SC_SETTINGS, SC_PLAY, SC_WASTED, SC_BUSTED };
 static Scene g_scene = SC_LOADING;
-static bool g_inGame = false, g_quit = false, g_bigMap = false, g_help = true;
+static bool g_inGame = false, g_quit = false, g_bigMap = false, g_help = false;
 static float g_camYaw = 0, g_camPitch = 0.3f, g_idleT = 0, g_sceneT = 0, g_msgT = 0, g_time = 0;
 static char g_msg[160] = "";
 static int g_skipMouse = 0;
 static Camera3D g_cam;
-
+// GPS and peaceful courier assignments use only the fictional road graph.
+// They never change the city simulation or route around police.
+static city::Graph g_navGraph;
+static city::Route g_navRoute;
+static int g_navTarget = -1, g_navStart = -1, g_fuelTarget = -1;
+static bool g_delivery = false;
+static int g_deliveryReward = 0, g_deliveries = 0;
+static float g_navRefresh = 0.f;
+static void ResetNavigation() {
+    g_navTarget = -1; g_navStart = -1; g_fuelTarget=-1; g_navRoute = {};
+    g_delivery = false; g_deliveryReward = 0; g_deliveries = 0;
+    g_bigMap = false; g_navRefresh = 0.f;
+}
+static city::Graph RepairGraph(int omit=-1,bool accountEvents=false) {
+    city::Graph graph(nodes.size());
+    for(int i=0;i<(int)edges.size();++i) {
+        if(i==omit||RoadRepairBlocked(i)||(accountEvents&&i<(int)g_edgeCnt.size()&&g_edgeCnt[i]>0))continue;
+        const Edge& e=edges[i];
+        graph[e.a].push_back({e.b,e.len});
+        graph[e.b].push_back({e.a,e.len});
+    }
+    return graph;
+}
+static void BuildNavGraph() {g_navGraph=RepairGraph();}
+static bool RoadworkEligible(int i) {
+    if(i<0||i>=(int)edges.size()||i==g_lotEdge||EdgeBlocked(i))return false;
+    const Edge& e=edges[i];
+    if(e.len<45.f||nodes[e.a].border||nodes[e.b].border)return false;
+    // Keep fuel outlets accessible, and only close an edge on an existing alternative loop.
+    for(const auto& st:g_stations)if(st.valid&&DistSeg(st.p,nodes[e.a].p,nodes[e.b].p,nullptr)<e.hw+19.f)return false;
+    return !city::shortestRoute(RepairGraph(i,true),e.a,e.b).nodes.empty();
+}
+static void UpdateNavigation(float dt);
+static void ToggleMap(bool open) {
+    g_bigMap = open;
+    if (open) EnableCursor();
+    else { DisableCursor(); g_skipMouse = 3; }
+}
+static bool HasWaypoint() { return g_navTarget >= 0 && g_navTarget < (int)nodes.size(); }
+static Vector2 NavTargetPos(){return g_fuelTarget>=0&&g_fuelTarget<city::Municipal::stationCount?g_stations[g_fuelTarget].p:nodes[g_navTarget].p;}
+static void ToggleMayorPanel(bool open) {
+    g_mayorPanel=open;
+    if(!open){g_roadworksPanel=false;g_servicesPanel=false;g_servicesNotice.clear();}
+    if(open)EnableCursor();
+    else {DisableCursor(); g_skipMouse=3;}
+}
+static Color NavColor() { return C(40, 223, 195); }
+static Vector2 NavPlayer() { return pl.car >= 0 ? cars[pl.car].p : pl.p; }
+static void RecalculateNavigation() {
+    if (!HasWaypoint() || g_navGraph.empty()) { g_navRoute = {}; return; }
+    g_navStart = NearestNode(NavPlayer());
+    g_navRoute = city::shortestRoute(g_navGraph, g_navStart, g_navTarget);
+}
+static void ClearWaypoint() {
+    g_navTarget = -1; g_navStart = -1; g_fuelTarget=-1; g_navRoute = {}; g_navRefresh = 0;
+}
+static bool SetWaypoint(int target) {
+    if (target < 0 || target >= (int)nodes.size() || nodes[target].border) return false;
+    g_navTarget = target; g_fuelTarget=-1; g_navRefresh = 0.f;
+    RecalculateNavigation();
+    if (g_navRoute.nodes.empty()) { ClearWaypoint(); return false; }
+    return true;
+}
+static float NavDistance() {
+    if (!HasWaypoint()) return 0.f;
+    if (g_navRoute.nodes.empty()) return Dist(NavPlayer(), nodes[g_navTarget].p);
+    return Dist(NavPlayer(), nodes[g_navRoute.nodes.front()].p) + g_navRoute.length + Dist(nodes[g_navTarget].p,NavTargetPos());
+}
+static int NearestDestination(Vector2 p) {
+    int best = -1; float distance = std::numeric_limits<float>::max();
+    for (int i = 0; i < (int)nodes.size(); ++i) {
+        if (nodes[i].border || nodes[i].adj.empty()) continue;
+        float d = Dist(p, nodes[i].p);
+        if (d < distance) { distance = d; best = i; }
+    }
+    return best;
+}
+static bool SetFuelWaypoint(int station) {
+    if(g_delivery||station<0||station>=city::Municipal::stationCount||!g_stations[station].valid)return false;
+    if(!SetWaypoint(NearestDestination(g_stations[station].p)))return false;
+    g_fuelTarget=station;
+    return true;
+}
 static void Msg(const char* s, float t = 3.f) { snprintf(g_msg, sizeof(g_msg), "%s", s); g_msgT = t; }
 static void AddHeat(int stars) {
     if (pl.crimeCd > 0) return;
@@ -726,7 +1117,11 @@ static void ResetFeatures();
 static void ResetCity();
 static void ResetJobs();
 static void NewGame() {
-    pl = Player(); ResetPlayer(); pl.money = 0; ResetFeatures(); ResetCity(); ResetJobs();
+    pl = Player(); ResetPlayer(); pl.money = 0; ResetFeatures();
+    g_roadworks.reset(edges.size()); g_roadworksPanel=false; g_roadworkSelected=-1;
+    ResetCity(); ResetJobs();
+    ResetNavigation(); BuildNavGraph(); g_clockOff = 0;
+    g_cityGov=city::Municipal{}; g_cityServices=city::CityServices{}; g_municipalRally=-1; g_municipalRallyGeneration=0; g_servicesPanel=false; g_servicesNotice.clear(); g_mayor=false; g_mayorPanel=false; g_transitTimer=12.f;
     BuildTraffic(); BuildPeds(); BuildPickups();
     ComputePlayerDist();
     g_inGame = true; g_msg[0] = 0; g_time = 0;
@@ -1101,7 +1496,8 @@ static void UpdateDrones(float dt) {
 // ---- экстренные службы -----------------------------------------------------------------
 static int CountService(int type) { int n = 0; for (const Car& c : cars) if (c.type == type && c.mode == M_EMERG) n++; return n; }
 static bool Dispatch(int type, Vector2 dest, int kind, int pedIdx) {
-    if (CountService(type) >= 2 || cars.size() > 170) return false;
+    const int limit=(type>=6&&type<=8)?g_cityServices.capacity(type-6,g_cityGov):2;
+    if (CountService(type) >= limit || cars.size() > 170) return false;
     Car c; c.type = type; c.mode = M_EMERG; c.dest = dest; c.destKind = kind; c.targetPed = pedIdx;
     c.col = type == 3 ? C(240, 240, 244) : (type == 6 ? C(240, 240, 242) : (type == 7 ? C(200, 30, 30) : C(236, 120, 30)));
     for (int tries = 0; tries < 30; tries++) { PlaceCarOnRoad(c, true); if (Dist(c.p, dest) < 280.f) break; }      // выезжает не слишком далеко от места вызова
@@ -1111,9 +1507,11 @@ static bool Dispatch(int type, Vector2 dest, int kind, int pedIdx) {
         std::swap(c.from, c.to); c.p = c.p - RightOf(dir) * (2.f * c.lane); c.yaw = atan2f(-dir.x, -dir.y);
     }
     cars.push_back(c);
+    if(type>=6&&type<=8)g_cityServices.called(type-6);
     return true;
 }
 static void ServiceAction(Car& c) {
+    if(c.type>=6&&c.type<=8)g_cityServices.completed(c.type-6);
     Vector2 pp = PlayerPos();
     if (c.type == 3) { AccidentDpsArrived((int)(&c - &cars[0])); return; }
     if (c.type == 6) {
@@ -1491,7 +1889,7 @@ static const char* JOB_NAMES[5] = {"Безработный", "Фельдшер �
 static const char* JOB_SHORT[5] = {"", "Скорая помощь", "Пожарная охрана", "ДПС", "ППС"};
 static const int JOB_CAR[5] = {0, 6, 7, 3, 9};
 enum { TK_NONE = 0, TK_TREAT, TK_FIRE, TK_ACC, TK_SPEEDER, TK_THIEF, TK_SUSPECT };
-struct JobTask { int kind = TK_NONE; Vector2 pos{0, 0}; int ref = -1, ref2 = -1; float t = 0, limit = 120, prog = 0; int reward = 0; bool active = false; char text[120] = {0}; };
+struct JobTask { int kind = TK_NONE; Vector2 pos{0, 0}; int ref = -1, ref2 = -1; float t = 0, limit = 120, prog = 0; int reward = 0; bool active = false; char text[192] = {0}; };
 struct DocCheck { bool open = false; int kind = 0, idx = -1, flags = 0; char name[64] = {0}, plate[24] = {0}; };
 struct PCheck { int state = 0; float t = 0, cd = 80.f, stopT = 0; int car = -1; bool foot = false; };
 static int g_job = JOB_NONE; static bool g_duty = false;
@@ -1504,7 +1902,7 @@ enum { DF_LICENSE = 1, DF_INSUR = 2, DF_STOLEN = 4, DF_DRUNK = 8, DF_WANTED = 16
 static const char* SURNAMES[] = {"Иванов", "Петров", "Сидоров", "Кузнецов", "Попов", "Соколов", "Лебедев", "Козлов", "Новиков", "Морозов", "Волков", "Орлов"};
 
 static void LookFor(Color& shirt, Color& pants, Color& jacket) {      // форма игрока на смене
-    shirt = C(120, 120, 126); pants = C(44, 58, 94); jacket = C(28, 28, 30);
+    shirt = C(120, 120, 126); pants = C(57, 57, 51); jacket = C(96, 70, 50);
     if (!g_duty) return;
     if (g_job == JOB_AMB) { jacket = C(232, 96, 44); shirt = C(240, 240, 240); pants = C(40, 50, 70); }
     else if (g_job == JOB_FIRE) { jacket = C(196, 168, 46); shirt = C(200, 170, 50); pants = C(46, 46, 52); }
@@ -1790,12 +2188,14 @@ static void SpawnServiceCar() {
     cars.push_back(c);
     char b[120]; snprintf(b, sizeof(b), "Служебная машина подана: %s. Садитесь (F)", CT[type].name); Msg(b, 4.f);
 }
-static void StartShift() { if (!g_job) return; g_duty = true; g_shiftEarn = 0; g_shiftDone = 0; g_taskCd = 6.f; SpawnServiceCar(); }
+static void StartShift() { if(g_mayor){Msg("Сначала завершите работу мэра",3.f);return;} if (!g_job) return; g_duty = true; g_shiftEarn = 0; g_shiftDone = 0; g_taskCd = 6.f; SpawnServiceCar(); }
 static void EndShift() {
-    if (!g_duty) return; EndTask(false, "Смена закончена, вызов отменён"); g_duty = false;
+    if (!g_duty) return;
+    EndTask(false, "Смена закончена, вызов отменён"); g_duty = false;
     char b[140]; snprintf(b, sizeof(b), "Смена закончена. Вызовов: %d, заработано: %d ₽", g_shiftDone, g_shiftEarn); Msg(b, 4.f);
 }
 static void HireJob(int job) {
+    if(g_mayor){Msg("Сначала завершите работу мэра",3.f);return;}
     if (g_job == job) return;
     if (pl.wanted > 0) { PushSms("Отдел кадров", "Отказ: вы находитесь в розыске."); Msg("Отказ: вы в розыске", 3.f); return; }
     if ((job == JOB_DPS || job == JOB_PPS) && pl.kills > 0) { PushSms("Отдел кадров", "Отказ: служба безопасности выявила причастность к насилию."); Msg("Отказ службы безопасности", 3.f); return; }
@@ -1888,8 +2288,10 @@ static void NextNode(Car& c) {
     bool routed = (c.mode == M_CHASE || c.mode == M_EMERG);
     for (const Link& l : n.adj) if (l.n != c.from && (routed || !EdgeBlocked(l.e))) cand.push_back(&l);
     if (cand.empty()) {
-        if (!routed) { PlaceCarOnRoad(c, true); return; }
-        for (const Link& l : n.adj) cand.push_back(&l);
+        if (!routed) {
+            for(const Link& l:n.adj)if(!EdgeBlocked(l.e))cand.push_back(&l);
+            if(cand.empty()){PlaceCarOnRoad(c,true);return;}
+        } else for (const Link& l : n.adj) cand.push_back(&l);
     }
     const Link* pick = cand[Ri((int)cand.size())];
     const std::vector<float>* rt = nullptr;
@@ -2037,11 +2439,29 @@ static void ExitCar() {
     g_camYaw = c.yaw;
 }
 
+// Local game-space closure envelope; let vehicles already on site leave safely.
+// This is only enforced on civilian player driving; emergency access is unaffected.
+static bool EntersRepairZone(Vector2 before,Vector2 after) {
+    for(int i=0;i<(int)edges.size();++i)if(RoadRepairBlocked(i)) {
+        const Edge& e=edges[i]; Vector2 a=nodes[e.a].p, r=RightOf(e.d);
+        auto inside=[&](Vector2 p) {
+            Vector2 v=p-a; float u=Dot(v,e.d), lateral=fabsf(Dot(v,r));
+            return u>10.f&&u<e.len-10.f&&lateral<e.hw+1.f;
+        };
+        if(!inside(before)&&inside(after))return true;
+    }
+    return false;
+}
 static void DrivePlayer(Car& c, float dt) {
     const CarType& T = CT[c.type];
     float thr = (IsKeyDown(KEY_W) || IsKeyDown(KEY_UP) ? 1.f : 0.f) - (IsKeyDown(KEY_S) || IsKeyDown(KEY_DOWN) ? 1.f : 0.f);
     float str = (IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT) ? 1.f : 0.f) - (IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT) ? 1.f : 0.f);
     bool hb = IsKeyDown(KEY_SPACE);
+    if(c.fuel<=0.f){
+        c.fuel=0.f;
+        if((thr>0 && c.speed>=-.5f)||(thr<0 && c.speed<=.5f))thr=0.f;
+        if(!c.fuelWarned){Msg("Топливо закончилось. Найдите АЗС на карте",4.f);c.fuelWarned=true;}
+    }
     float boost = IsKeyDown(KEY_LEFT_SHIFT) ? 1.15f : 1.f;
     if (thr > 0) { if (c.speed < -0.5f) c.speed += 24.f * dt; else c.speed += T.acc * boost * thr * (1.f - Cl(c.speed / (T.maxV * boost), 0.f, 1.f)) * dt; }
     else if (thr < 0) { if (c.speed > 0.5f) c.speed -= 22.f * dt; else c.speed += thr * T.acc * 0.6f * dt; }
@@ -2054,15 +2474,26 @@ static void DrivePlayer(Car& c, float dt) {
     float grip = 1.f / (1.f + fabsf(c.speed) * 0.045f);
     c.yaw += c.steer * grip * (c.speed / 4.2f) * dt * 2.1f * (fabsf(c.speed) < 0.2f ? 0.f : 1.f);
     Vector2 f = Fwd(c.yaw);
-    c.p = c.p + f * (c.speed * dt);
+    Vector2 next=c.p+f*(c.speed*dt);
+    if(!IsPol(c.type)&&c.type!=6&&c.type!=7&&c.type!=8&&EntersRepairZone(c.p,next)) {
+        c.speed=0.f;
+        if(g_msgT<=0)Msg("ДПС: ремонт дороги, следуйте объезду",3.f);
+    } else c.p=next;
     c.wheel += c.speed * dt;
+    if(c.fuel>0.f){
+        c.fuel=std::max(0.f,c.fuel-city::fuelUse(c.speed,thr,dt));
+        if(c.fuel<5.f&&!c.fuelWarned){Msg("Мало топлива — заправьтесь на АЗС",3.f);c.fuelWarned=true;}
+        if(c.fuel<=0.f) c.fuelWarned=false;
+    }
     c.honk = IsKeyDown(KEY_H) && false;
 }
 
 static void UpdateOnFoot(float dt) {
     Vector2 f = Fwd(g_camYaw), l = Fwd(g_camYaw + PI * 0.5f), mv{0, 0};
-    if (IsKeyDown(KEY_W)) mv = mv + f; if (IsKeyDown(KEY_S)) mv = mv - f;
-    if (IsKeyDown(KEY_A)) mv = mv + l; if (IsKeyDown(KEY_D)) mv = mv - l;
+    if (IsKeyDown(KEY_W)) mv = mv + f;
+    if (IsKeyDown(KEY_S)) mv = mv - f;
+    if (IsKeyDown(KEY_A)) mv = mv + l;
+    if (IsKeyDown(KEY_D)) mv = mv - l;
     float len = Len(mv); bool moving = len > 0.01f;
     float spd = IsKeyDown(KEY_LEFT_SHIFT) ? 8.2f : 4.6f;
     if (moving) {
@@ -2256,6 +2687,7 @@ static void UpdatePickups(float dt) {
 }
 
 static void RespawnPlayer(bool wasted) {
+    g_mayorPanel=false; g_roadworksPanel=false; g_roadworkSelected=-1; g_servicesPanel=false; g_servicesNotice.clear(); g_delivery = false; g_deliveryReward = 0; ClearWaypoint();
     if (pl.car >= 0) { cars[pl.car].mode = M_PARK; }
     int fine = wasted ? 500 : 300; pl.money -= std::min(pl.money, fine);
     ResetPlayer();
@@ -2264,7 +2696,7 @@ static void RespawnPlayer(bool wasted) {
 static void UpdateCamera(float dt) {
     Vector2 md = GetMouseDelta();
     if (g_skipMouse > 0) { g_skipMouse--; md = Vector2{0, 0}; }
-    float sens = 0.0026f;
+    float sens = 0.0026f * (g_settings.mouseSensitivity / 100.f);
     g_camYaw -= md.x * sens; g_camPitch = Cl(g_camPitch + md.y * sens, 0.03f, 1.35f);
     bool inCar = pl.car >= 0;
     if (g_phone && g_app == 5) {      // камера телефона: от первого лица или селфи
@@ -2281,13 +2713,13 @@ static void UpdateCamera(float dt) {
         g_cam2 = Vector2{pos.x, pos.z}; g_camF = Norm(Vector2{tg.x - pos.x, tg.z - pos.z});
         return;
     }
-    float dist = 5.2f; Vector3 tg;
+    float dist = g_quality > 0 ? 4.1f : 5.2f; Vector3 tg;
     if (inCar) {
         const Car& c = cars[pl.car];
         if (fabsf(md.x) + fabsf(md.y) < 0.5f) g_idleT += dt; else g_idleT = 0;
         if (g_idleT > 0.6f && c.speed > 1.5f) g_camYaw += WrapPi(c.yaw - g_camYaw) * Cl(2.6f * dt, 0.f, 1.f);
         dist = 8.6f + fabsf(c.speed) * 0.06f; tg = Vector3{c.p.x, 1.6f, c.p.y};
-    } else tg = Vector3{pl.p.x, pl.y + 1.45f, pl.p.y};
+    } else tg = Vector3{pl.p.x, pl.y + (g_quality > 0 ? 1.12f : 1.45f), pl.p.y};
     Vector2 f = Fwd(g_camYaw);
     float hd = dist * cosf(g_camPitch), vd = dist * sinf(g_camPitch);
     Vector3 pos{tg.x - f.x * hd, tg.y + vd, tg.z - f.y * hd};
@@ -2299,17 +2731,167 @@ static void UpdateCamera(float dt) {
         pos.x = Lp(tg.x, pos.x, 0.75f); pos.y = Lp(tg.y, pos.y, 0.75f); pos.z = Lp(tg.z, pos.z, 0.75f);
     }
     pos.y = std::max(pos.y, 0.35f);
-    g_cam.position = pos; g_cam.target = tg; g_cam.up = Vector3{0, 1, 0}; g_cam.fovy = 65.f; g_cam.projection = CAMERA_PERSPECTIVE;
+    g_cam.position = pos; g_cam.target = tg; g_cam.up = Vector3{0, 1, 0}; g_cam.fovy = g_quality > 0 && !inCar ? 59.f : 65.f; g_cam.projection = CAMERA_PERSPECTIVE;
     g_cam2 = Vector2{pos.x, pos.z}; g_camF = Norm(Vector2{tg.x - pos.x, tg.z - pos.z});
 }
 
 static void UpdateCameraApp(float dt);
+static void StartCourier() {
+    if (g_delivery) {
+        g_delivery = false; g_deliveryReward = 0; ClearWaypoint();
+        Msg("Заказ курьера отменён", 2.5f); return;
+    }
+    if (g_duty || g_mayor) { Msg("Сначала завершите текущую смену", 2.5f); return; }
+    if (pl.wanted > 0) { Msg("Задания курьера доступны без розыска", 3.f); return; }
+    std::vector<std::pair<int, float>> candidates;
+    const int start = NearestNode(NavPlayer());
+    for (int i = 0; i < (int)nodes.size(); ++i) {
+        if (nodes[i].border || Dist(NavPlayer(), nodes[i].p) < 180.f) continue;
+        city::Route path = city::shortestRoute(g_navGraph, start, i);
+        if (!path.nodes.empty() && path.length >= 220.f && path.length <= 750.f)
+            candidates.push_back({i, path.length});
+    }
+    if (candidates.empty()) { Msg("Нет доступных заказов поблизости", 2.5f); return; }
+    auto chosen = candidates[Ri((int)candidates.size())];
+    if (!SetWaypoint(chosen.first)) return;
+    g_delivery = true; g_deliveryReward = city::courierReward(chosen.second);
+    Msg("Доставка принята. Следуйте по бирюзовому маршруту", 4.f);
+}
+static bool RefuelPlayer(bool announce=true) {
+    if(pl.car<0){if(announce)Msg("Сначала сядьте в автомобиль",2.5f);return false;}
+    Car& car=cars[pl.car];
+    int i=NearestFuelStation(car.p);
+    if(i<0||Dist(car.p,g_stations[i].p)>18.f){if(announce)Msg("Подъедьте к АЗС",2.5f);return false;}
+    if(fabsf(car.speed)>1.f){if(announce)Msg("Для заправки полностью остановитесь",2.5f);return false;}
+    if(g_time-car.lastRefuel<g_cityGov.cooldown()){if(announce)Msg("Лимит заправки: немного подождите",2.5f);return false;}
+    auto fill=city::refuel(g_cityGov,i,TankCapacity(car),car.fuel,pl.money);
+    if(fill.liters<=0){
+        if(announce)Msg(car.fuel>=TankCapacity(car)-.15f?"Бак уже полный":g_cityGov.fuel[i]<.1f?"На АЗС нет топлива":"Недостаточно денег на заправку",3.f);
+        return false;
+    }
+    car.fuel=std::min(TankCapacity(car),car.fuel+fill.liters);car.lastRefuel=g_time;car.fuelWarned=false;pl.money-=fill.cost;
+    if(announce){char b[120];snprintf(b,sizeof(b),"Заправлено %.1f л • %d ₽",fill.liters,fill.cost);Msg(b,3.f);}
+    return true;
+}
+static void MayorToggleJob() {
+    if(g_mayor){g_mayor=false;Msg("Вы прекратили работу мэра",3.f);return;}
+    if(pl.wanted>0||g_duty||g_delivery){Msg("Для работы мэра завершите смену или заказ и снимите розыск",4.f);return;}
+    if(g_job)QuitJob();
+    g_mayor=true;g_cityGov.salaryTimer=0.f;
+    Msg("Вы заняли должность мэра. Управляйте бюджетом и поставками",4.f);
+}
+static bool ApplyRoadwork(int i,int action) {
+    if(!g_mayor||pl.wanted||!g_roadworks.valid(i))return false;
+    bool ok=false;
+    switch(action) {
+        case 0:ok=g_roadworks.begin(i,edges[i].len,RoadworkEligible(i),g_cityGov.treasury,g_cityGov.approval);break;
+        case 1:ok=g_roadworks.pause(i,g_cityGov.approval);break;
+        case 2:ok=g_roadworks.resume(i);break;
+        case 3:ok=g_roadworks.release(i,g_cityGov.approval);break;
+        case 4:ok=g_roadworks.cancel(i,g_cityGov.approval);break;
+    }
+    if(ok){BuildNavGraph();RecalculateNavigation();}
+    return ok;
+}
+// Only event duration/administrative status is affected. Existing cleanup
+// removes barriers and returns peaceful event participants to normal life.
+static void ConcludeMunicipalRally() {
+    for(auto it=g_evts.begin();it!=g_evts.end();++it) {
+        if(it->id!=g_municipalRally||it->type!=1)continue;
+        if(it->active)it->dur=std::min(it->dur,it->t+3.f);
+        else { g_evts.erase(it);g_municipalRally=-1; }
+        return;
+    }
+}
+static void SyncMunicipalRally(bool activeWorld) {
+    if(g_municipalRally>=0) {
+        bool exists=false;
+        for(const auto& e:g_evts)if(e.id==g_municipalRally&&e.type==1)exists=true;
+        if(!exists) {
+            g_municipalRally=-1;
+            if(g_municipalRallyGeneration==g_cityServices.demonstrations)g_cityServices.concludeNaturally();
+        }
+    }
+    if(!activeWorld||g_municipalRally>=0)return;
+    for(const auto& e:g_evts)if(e.type==1) {
+        if(!g_cityServices.protestActive)g_cityServices.openProtest();
+        g_municipalRally=e.id;
+        g_municipalRallyGeneration=g_cityServices.demonstrations;
+        return;
+    }
+    if(g_cityServices.protestActive&&g_evts.empty()&&CreateEvent(1,MON,false)) {
+        g_municipalRally=g_evts.back().id;
+        g_municipalRallyGeneration=g_cityServices.demonstrations;
+    }
+}
+static void UpdateMunicipal(float dt,bool activeWorld) {
+    g_cityGov.tick(dt);
+    auto changes=g_cityServices.tick(dt,g_cityGov);
+    if(changes.naturalConclusion)ConcludeMunicipalRally();
+    SyncMunicipalRally(activeWorld);
+    if(g_mayor) {
+        if(changes.newOutages>0)Msg("ЖКХ: зарегистрирован сбой городской услуги",4.f);
+        else if(changes.newProtest)Msg("В городе выросло недовольство. Откройте раздел ЖКХ и службы",4.f);
+    }
+    for(int i=0;i<(int)g_roadworks.sites.size();++i) {
+        auto old=g_roadworks.sites[i].state;
+        g_roadworks.tick(i,edges[i].len,dt);
+        if(old==city::RepairState::Active&&g_roadworks.sites[i].state==city::RepairState::Ready)
+            Msg("Ремонт завершён. Откройте дорогу в мэрии",4.f);
+    }
+    if(g_mayor&&pl.wanted==0){
+        g_cityGov.salaryTimer+=dt;
+        if(g_cityGov.salaryTimer>=60.f){g_cityGov.salaryTimer=0;if(g_cityGov.treasury>=450.f){g_cityGov.treasury-=450.f;pl.money+=450;Msg("Зарплата мэра: +450 ₽",2.5f);}}
+    }
+    if(!activeWorld)return;
+    g_transitTimer-=dt;
+    if(g_transitTimer<=0.f){
+        g_transitTimer=18.f;
+        int buses=0;for(const Car& c:cars)if(c.type==4&&c.mode==M_TRAFFIC&&!c.dead)buses++;
+        if(buses<g_cityGov.busTarget()&&cars.size()<145){
+            Car bus;bus.type=4;bus.mode=M_TRAFFIC;bus.col=C(232,188,47);
+            PlaceCarOnRoad(bus,true);if(Dist(bus.p,PlayerPos())>80.f)cars.push_back(bus);
+        } else if(buses>g_cityGov.busTarget()){
+            for(Car& c:cars)if(c.type==4&&c.mode==M_TRAFFIC&&!c.dead&&!c.hold&&!c.jobCar&&Dist(c.p,PlayerPos())>150.f&&c.doc<0){
+                c.type=2;c.col=CarPaint();break;
+            }
+        }
+    }
+}
+static void UpdateNavigation(float dt) {
+    if (!HasWaypoint()) return;
+    if (g_delivery && (g_duty || pl.wanted > 0 || pl.hp <= 0)) {
+        g_delivery = false; g_deliveryReward = 0; ClearWaypoint();
+        Msg("Заказ курьера отменён", 3.f); return;
+    }
+    g_navRefresh -= dt;
+    if (g_navRefresh <= 0.f) {
+        g_navRefresh = 0.5f;
+        if (NearestNode(NavPlayer()) != g_navStart) RecalculateNavigation();
+    }
+    if (Dist(NavPlayer(), NavTargetPos()) < 13.f) {
+        if (g_delivery) {
+            if (pl.car >= 0 && fabsf(cars[pl.car].speed) > 1.8f) return;
+            pl.money += g_deliveryReward; g_deliveries++;
+            char msg[100]; snprintf(msg, sizeof(msg), "Доставка выполнена! +%d ₽", g_deliveryReward);
+            Msg(msg, 4.f); g_delivery = false; g_deliveryReward = 0;
+        } else Msg(g_fuelTarget>=0?"Вы у АЗС. Остановитесь и нажмите U":"Вы прибыли к отмеченной точке", 3.f);
+        ClearWaypoint();
+    }
+}
 static void UpdatePlay(float dt) {
-    g_time += dt;
+    g_time += dt; UpdateMunicipal(dt,true);
     pl.hurtFlash = std::max(0.f, pl.hurtFlash - dt);
     g_msgT = std::max(0.f, g_msgT - dt); g_notifT = std::max(0.f, g_notifT - dt);
     if (IsKeyPressed(KEY_H)) g_help = !g_help;
-    if (IsKeyPressed(KEY_M)) g_bigMap = !g_bigMap;
+    if (!g_phone && !g_doc.open && !g_pick && IsKeyPressed(KEY_J)) StartCourier();
+    if (!g_phone && IsKeyPressed(KEY_Y)) {
+        g_weather = (g_weather + 1) % 3;
+        char weatherMessage[80]; snprintf(weatherMessage, sizeof(weatherMessage), "Погода: %s", WEATHER_NAMES[g_weather]);
+        Msg(weatherMessage, 2.f);
+    }
+    g_weatherMix = Lp(g_weatherMix, g_weather ? 1.f : 0.f, Cl(dt * 1.4f, 0.f, 1.f));
+    g_rainMix = Lp(g_rainMix, g_weather == 2 ? 1.f : 0.f, Cl(dt * 1.2f, 0.f, 1.f));
     if (IsKeyPressed(KEY_G)) CycleQuality();
     if (IsKeyPressed(KEY_T)) { g_clockOff += 60.f; Msg("Прошёл час", 1.5f); }
     bool camApp = g_phone && g_app == 5;
@@ -2318,6 +2900,7 @@ static void UpdatePlay(float dt) {
     else {
         Car& c = cars[pl.car];
         DrivePlayer(c, dt);
+        if (!g_phone && !g_doc.open && IsKeyPressed(KEY_U)) RefuelPlayer();
         if (IsKeyPressed(KEY_F)) { if (fabsf(c.speed) < 9.f) ExitCar(); else Msg("Слишком быстро, чтобы выйти!", 1.5f); }
     }
     if (camApp) UpdateCameraApp(dt);
@@ -2375,6 +2958,7 @@ static void UpdatePlay(float dt) {
     // регенерация и смерть
     if (pl.hurtFlash <= 0) { pl.regenT += dt; if (pl.regenT > 1.f) { pl.regenT = 0; pl.hp = std::min(100.f, pl.hp + 1.f); } } else pl.regenT = 0;
     if (pl.hp <= 0) { g_scene = SC_WASTED; g_sceneT = 0; g_pick = 0; }
+    UpdateNavigation(dt);
     UpdateCamera(dt);
 }
 
@@ -2423,40 +3007,206 @@ static void DrawEventDecor(const Evt& e, double t) {
     }
 }
 
+static void DrawFuelStation(const StationPlace& station,int index,float distance) {
+    const Vector2 p=station.p;const float yaw=station.yaw;
+    if(!Visible(p,22.f))return;
+    Color trim=g_cityGov.fuel[index]<.1f?C(221,91,58):C(24,181,160);
+    rlPushMatrix();rlTranslatef(p.x,0.f,p.y);rlRotatef(yaw*RAD2DEG,0,1,0);g_yaw=yaw;
+    Part(0,.035f,0,32,.07f,29,Mt(C(92,99,106),MT_ASPH));
+    Part(0,4.6f,0,21,.58f,17,Mt(C(220,229,232),MT_PAINT));
+    Part(0,4.52f,8.52f,21.1f,.42f,.18f,Mt(trim,MT_EMIS));
+    Part(0,4.52f,-8.52f,21.1f,.42f,.18f,Mt(trim,MT_EMIS));
+    for(int x:{-1,1})for(int z:{-1,1})Part(x*8.6f,2.1f,z*6.6f,.38f,4.2f,.38f,Mt(C(218,225,230),MT_METAL));
+    for(int pump:{-1,0,1}){
+        float x=pump*6.f;
+        Part(x,.16f,0,2.5f,.3f,3.8f,Mt(C(194,197,196),MT_WALK));
+        Part(x,1.05f,0,.92f,1.8f,1.28f,Mt(C(238,240,240),MT_PAINT));
+        Part(x,1.5f,.73f,.61f,.48f,.05f,Mt(C(22,45,58),MT_GLASS));
+        Part(x,1.85f,0,1.05f,.24f,1.4f,Mt(trim,MT_EMIS));
+        if(distance<90.f) { Part(x+.54f,.85f,.24f,.06f,1.18f,.07f,Mt(C(29,35,38),MT_METAL)); Part(x+.54f,.32f,.11f,.07f,.06f,.32f,C(29,35,38)); }
+    }
+    Part(0,1.65f,-11.2f,14.f,3.3f,4.8f,Mt(C(202,211,219),MT_WALK));
+    Part(0,2.f,-8.75f,10,1.45f,.08f,Mt(C(38,63,78),MT_GLASS));
+    Part(0,3.08f,-8.72f,14,.34f,.09f,Mt(trim,MT_EMIS));
+    Part(13.2f,3.6f,7.f,.28f,7.2f,.28f,Mt(C(92,107,117),MT_METAL));
+    Part(13.2f,6.1f,7.f,3.5f,1.7f,.8f,Mt(trim,MT_PAINT));
+    if(g_quality>0 && !g_shadowPass && distance<115.f) {
+        Color dark=Mt(C(50,53,51),MT_METAL);
+        // Ribbed canopy underside, window divisions, hose loop, kerb protectors.
+        for(int k=-4;k<=4;k++)Part(k*2.15f,4.27f,0,.12f,.09f,16.3f,dark);
+        for(int k=-3;k<=3;k++)Part(k*1.35f,2.f,-8.69f,.10f,1.48f,.10f,dark);
+        Part(0,1.1f,-8.66f,1.6f,2.12f,.10f,Mt(C(44,55,57),MT_GLASS));
+        for(int n=-1;n<=1;n++) {
+            float x=n*6.f;
+            for(int side:{-1,1})
+                Part(x+side*1.0f,.68f,1.8f,.17f,1.0f,.17f,Mt(C(206,179,73),MT_PAINT));
+            for(int k=0;k<6;k++)
+                Part(x,1.50f+(k%2)*.10f,.764f,.09f,.055f,.012f,Mt(C(151,192,161),MT_EMIS));
+            Color hose=C(38,35,32);
+            DrawCylinderEx({x+.5f,1.6f,-.16f},{x+.78f,.68f,-.18f},.036f,.036f,5,hose);
+            DrawCylinderEx({x+.78f,.68f,-.18f},{x+.58f,.24f,-.18f},.036f,.036f,5,hose);
+            DrawCylinderEx({x+.58f,.24f,-.18f},{x+.50f,.85f,.12f},.036f,.036f,5,hose);
+        }
+    }
+    if(g_night>.35f&&!g_shadowPass){
+        for(int x:{-1,1})Part(x*5.f,4.24f,0,1.8f,.08f,5.f,Mt(C(255,244,208),MT_EMIS));
+    }
+    rlPopMatrix();
+}
+// Decorative urban infrastructure. Anchored to existing road edges, never changes
+// navigation, collisions, traffic or station stock. Segments remain above vehicles.
+static void DrawStreetDetail(const Edge& e, Vector2 cam, bool shadow) {
+    if(g_quality==0 || e.cls>2 || e.len<32.f) return;
+    Vector2 a=nodes[e.a].p, r=RightOf(e.d);
+    const float yaw=atan2f(e.d.x,e.d.y), range=g_quality==2?140.f:85.f;
+    float along=Cl(Dot(cam-a,e.d),0.f,e.len);
+    if(Dist(cam,a+e.d*along)>range) return;
+    int count=std::max(1,(int)ceilf((e.len-20.f)/42.f));
+    float stride=(e.len-20.f)/count;
+    // Keep poles off the carriageway and away from intersections.
+    for(int k=0;k<=count;k++) {
+        float u=10.f+stride*k;
+        Vector2 q=a+e.d*u+r*(e.hw+2.9f);
+        if(Dist(q,cam)>range)continue;
+        DrawCylinder({q.x,.10f,q.y},.085f,.13f,8.2f,6,Mt(C(92,88,77),MT_METAL));
+        BoxW(q.x,.22f,q.y,yaw,.38f,.44f,.38f,Mt(C(143,135,118),MT_WALK));
+        BoxW(q.x,8.0f,q.y,yaw,.92f,.12f,.15f,Mt(C(89,84,75),MT_METAL));
+        if(k==count)continue;
+        for(int wire=-1;wire<=1;wire+=2) {
+            Vector2 start=q+r*(wire*.32f);
+            Color cable=Mt(C(36,35,32),MT_METAL);
+            const int segments=g_quality==2?6:3;
+            Vector3 prev{start.x,8.1f,start.y};
+            for(int j=1;j<=segments;j++) {
+                float t=j/(float)segments;
+                Vector2 v=start+e.d*(stride*t);
+                Vector3 next{v.x,8.1f-.62f*4.f*t*(1.f-t),v.y};
+                if(g_quality==2) DrawCylinderEx(prev,next,.026f,.026f,4,cable);
+                else DrawLine3D(prev,next,C(36,35,32));
+                prev=next;
+            }
+        }
+        if(!shadow && g_quality==2 && Dist(q,cam)<62.f) {
+            Vector2 drain=a+e.d*u+r*(e.hw-.28f);
+            BoxW(drain.x,.11f,drain.y,yaw,.46f,.014f,.68f,C(41,40,37));
+            for(int j=-4;j<=4;j++) {
+                Vector2 v=drain+e.d*(j*.073f);
+                BoxW(v.x,.12f,v.y,yaw,.41f,.012f,.027f,Mt(C(108,105,95),MT_METAL));
+            }
+            Vector2 q2=q+e.d*2.f;
+            BoxW(q2.x,.043f,q2.y,yaw,.6f,.012f,.6f,Mt(C(100,96,86),MT_WALK));
+        }
+    }
+}
+// Visible roadworks and municipal traffic-control staff. These models are purely
+// fictional decoration; closure/traffic decisions use the road graph above.
+static void DrawRoadworksDecor(Vector2 cam,bool shadow,double time) {
+    for(int i=0;i<(int)g_roadworks.sites.size();++i) {
+        const auto& job=g_roadworks.sites[i];
+        if(job.state==city::RepairState::Available)continue;
+        const Edge& e=edges[i];Vector2 a=nodes[e.a].p, mid=a+e.d*(e.len*.5f), r=RightOf(e.d);
+        if(Dist(mid,cam)>150.f+e.len*.5f)continue;
+        float yaw=atan2f(e.d.x,e.d.y);
+        float len=e.len-22.f;
+        if(!shadow) {
+            // Repair surface is deliberately visual only; old geometry remains the same.
+            GroundSurface(mid.x,.106f,mid.y,yaw,e.hw*1.72f,.009f,len,
+                Mt(job.state==city::RepairState::Complete?C(86,83,79):C(155,113,73),MT_ASPH),g_texAsphalt,4.0f);
+            if(g_roadworks.closed(i)&&job.progress>0) {
+                float done=len*job.progress;
+                Vector2 q=a+e.d*(11.f+done*.5f);
+                GroundSurface(q.x,.118f,q.y,yaw,e.hw*1.72f,.008f,done,
+                    Mt(C(76,73,71),MT_ASPH),g_texAsphalt,4.0f);
+            }
+        }
+        if(!g_roadworks.closed(i))continue;
+        for(int end:{-1,1}) {
+            float u=end<0?10.f:e.len-10.f;
+            Vector2 gate=a+e.d*u;
+            // Traffic gates on the sides leave a clearly marked access lane for the emergency simulation.
+            for(int side:{-1,1}) {
+                Vector2 p=gate+r*(side*e.hw*.66f);
+                BoxW(p.x,.17f,p.y,yaw,1.10f,.34f,.52f,C(86,89,90));
+                BoxW(p.x,.72f,p.y,yaw,1.3f,.21f,.09f,C(236,233,220));
+                for(int n=-2;n<=2;n+=2){
+                    Vector2 stripe=p+r*(n*.25f);
+                    BoxW(stripe.x,.72f,stripe.y,yaw,.24f,.22f,.11f,C(244,115,31));
+                }
+                BoxW(p.x,1.04f,p.y,yaw,.18f,.18f,.18f,Mt(C(253,193,52),MT_EMIS));
+            }
+            Vector2 post=gate+r*(e.hw+1.6f);
+            BoxW(post.x,.8f,post.y,yaw,.1f,1.6f,.10f,Mt(C(90,91,93),MT_METAL));
+            BoxW(post.x,1.45f,post.y,yaw,1.3f,.62f,.13f,C(36,80,170));
+            BoxW(post.x,1.56f,post.y,yaw,.78f,.12f,.15f,C(245,245,230));
+            BoxW(post.x,1.32f,post.y,yaw,.48f,.10f,.15f,C(245,245,230));
+            if(!shadow&&Dist(post,cam)<74.f) {
+                Vector2 officer=post+r*.48f;
+                DrawHuman({officer.x,.1f,officer.y},yaw+(end>0?0.f:PI),0,0,0,
+                          C(215,225,66),C(35,45,65),C(230,193,159),C(25,34,53),C(216,225,66),false);
+            }
+        }
+        const int cones=std::min(16,(int)(len/5.f));
+        for(int k=0;k<cones;k++){
+            Vector2 p=a+e.d*(11.f+(k+.5f)*len/cones)+r*(e.hw*.9f);
+            if(Dist(p,cam)>140.f)continue;
+            DrawCylinder({p.x,.11f,p.y},.15f,.27f,.55f,g_quality==0?5:8,C(245,102,24));
+            DrawCylinder({p.x,.40f,p.y},.17f,.20f,.1f,6,C(232,232,224));
+        }
+        if(!shadow&&Dist(mid,cam)<95.f) {
+            // Parked traffic-control prop near the closed span, well outside driving lanes.
+            Vector2 p=mid+r*(e.hw+2.1f);
+            if(!PointInAnyBuilding(p,1.5f)) {
+                Car marker;marker.p=p;marker.yaw=yaw;marker.type=3;marker.mode=M_PARK;marker.col=C(224,227,229);
+                DrawCar(marker,Dist(p,cam),time);
+            }
+        }
+    }
+}
 static void DrawWorld(bool shadow) {
     double t = GetTime();
     Vector2 cam = shadow ? Vector2{g_cam.target.x, g_cam.target.z} : g_cam2;
     g_shadowPass = shadow;
-    auto LIM = [&](float v) { return shadow ? std::min(v, 125.f) : v; };
+    auto LIM = [&](float v) { return shadow ? std::min(v, 125.f) : v * DetailScale(); };
+    const float roadRange = g_quality==0?210.f:420.f*DetailScale();
+    const int roadSides=g_quality==0?9:20;
     if (!shadow) {
-        BoxW(0, -0.05f, 0, 0, 3200, 0.1f, 2800, Mt(C(128, 142, 106), MT_GRASS));
+        GroundSurface(0,-.05f,0,0,3200,.1f,2800,Mt(C(124,133,91),MT_GRASS),g_texGrass,5.f);
         { Vector2 a = M2W(55, 35), b = M2W(232, 128);
-          BoxW((a.x + b.x) * 0.5f, 0.015f, (a.y + b.y) * 0.5f, 0, b.x - a.x, 0.03f, b.y - a.y, Mt(C(104, 160, 84), MT_GRASS)); }
+          GroundSurface((a.x+b.x)*.5f,.015f,(a.y+b.y)*.5f,0,b.x-a.x,.03f,b.y-a.y,Mt(C(112,139,92),MT_GRASS),g_texGrass,5.f); }
         Color fence = Mt(C(170, 170, 172), MT_WALK);
         BoxW(0, 1.5f, -BZ - 6, 0, 2 * BX + 40, 3, 1, fence); BoxW(0, 1.5f, BZ + 6, 0, 2 * BX + 40, 3, 1, fence);
         BoxW(-BX - 6, 1.5f, 0, 0, 1, 3, 2 * BZ + 40, fence); BoxW(BX + 6, 1.5f, 0, 0, 1, 3, 2 * BZ + 40, fence);
-        Color walk = Mt(C(150, 150, 146), MT_WALK), asph = Mt(C(74, 76, 82), MT_ASPH);
+        Color walk = Mt(Mix(C(174, 166, 147), C(106, 110, 113), g_rainMix), MT_WALK),
+              asph = Mt(Mix(C(111, 106, 98), C(47, 53, 56), g_rainMix), MT_ASPH);
         for (const Edge& e : edges) {
             Vector2 m = (nodes[e.a].p + nodes[e.b].p) * 0.5f;
-            if (Dist(m, cam) > 420.f + e.len * 0.5f) continue;
-            BoxW(m.x, 0.02f, m.y, atan2f(e.d.x, e.d.y), 2 * (e.hw + 4.f), 0.04f, e.len + 0.2f, walk);
+            if (Dist(m, cam) > roadRange + e.len * 0.5f) continue;
+            GroundSurface(m.x,.02f,m.y,atan2f(e.d.x,e.d.y),2*(e.hw+4.f),.04f,e.len+.2f,walk,g_texPaving,2.4f);
         }
-        for (const Node& n : nodes) if (n.adj.size() >= 3 && Dist(n.p, cam) < 420.f) DrawCylinder(Vector3{n.p.x, 0.f, n.p.y}, n.maxhw + 4.f, n.maxhw + 4.f, 0.04f, 20, walk);
+        for (const Node& n : nodes) if (n.adj.size() >= 3 && Dist(n.p, cam) < roadRange) DrawCylinder(Vector3{n.p.x, 0.f, n.p.y}, n.maxhw + 4.f, n.maxhw + 4.f, 0.04f, roadSides, walk);
         DrawCylinder(Vector3{MON.x, 0.f, MON.y}, 34.5f, 34.5f, 0.04f, 36, walk);
         for (const Edge& e : edges) {
             Vector2 m = (nodes[e.a].p + nodes[e.b].p) * 0.5f;
-            if (Dist(m, cam) > 420.f + e.len * 0.5f) continue;
-            BoxW(m.x, 0.05f, m.y, atan2f(e.d.x, e.d.y), 2 * e.hw, 0.1f, e.len + 0.1f, asph);
+            if (Dist(m, cam) > roadRange + e.len * 0.5f) continue;
+            GroundSurface(m.x,.05f,m.y,atan2f(e.d.x,e.d.y),2*e.hw,.1f,e.len+.1f,asph,g_texAsphalt,5.0f);
+            // Maintenance changes decorative pavement repair patches, never collision or traffic safety.
+            if(g_cityGov.upkeep<2&&e.len>28.f&&Dist(m,cam)<135.f*DetailScale()){
+                int patches=g_cityGov.upkeep==0?3:1;
+                for(int k=0;k<patches;k++){
+                    Vector2 q=nodes[e.a].p+e.d*(e.len*(.26f+.21f*k))+RightOf(e.d)*((k&1)?e.hw*.4f:-e.hw*.4f);
+                    BoxW(q.x,.106f,q.y,atan2f(e.d.x,e.d.y),1.6f+.35f*k,.004f,2.1f+.2f*k,Mt(C(45,50,59),MT_ASPH));
+                }
+            }
         }
-        for (const Node& n : nodes) if (n.adj.size() >= 3 && Dist(n.p, cam) < 420.f) DrawCylinder(Vector3{n.p.x, 0.f, n.p.y}, n.maxhw + 0.3f, n.maxhw + 0.3f, 0.1f, 20, asph);
+        for (const Node& n : nodes) if (n.adj.size() >= 3 && Dist(n.p, cam) < roadRange) DrawCylinder(Vector3{n.p.x, 0.f, n.p.y}, n.maxhw + 0.3f, n.maxhw + 0.3f, 0.1f, roadSides, asph);
         DrawCylinder(Vector3{MON.x, 0.f, MON.y}, 30.5f, 30.5f, 0.1f, 36, asph);
         DrawCylinder(Vector3{MON.x, 0.f, MON.y}, 11.5f, 11.5f, 0.26f, 28, Mt(C(120, 170, 96), MT_GRASS));
-        DrawCylinder(Vector3{W0.x, 0.f, W0.y}, 11.f, 11.f, 0.1f, 20, asph);
+        DrawCylinder(Vector3{W0.x, 0.f, W0.y}, 11.f, 11.f, 0.1f, roadSides, asph);
         DrawCylinder(Vector3{W0.x, 0.1f, W0.y}, 4.f, 4.f, 0.2f, 16, Mt(C(120, 170, 96), MT_GRASS));
         // бордюры вдоль дорог (обрываются у перекрёстков)
         for (const Edge& e : edges) {
             Vector2 m = (nodes[e.a].p + nodes[e.b].p) * 0.5f;
-            if (Dist(m, cam) > 260.f + e.len * 0.5f) continue;
+            if (Dist(m, cam) > 260.f * DetailScale() + e.len * 0.5f) continue;
             float a0 = nodes[e.a].adj.size() >= 3 ? nodes[e.a].maxhw + 0.6f : 0.f, a1 = nodes[e.b].adj.size() >= 3 ? nodes[e.b].maxhw + 0.6f : 0.f, len = e.len - a0 - a1;
             if (len < 3.f) continue;
             Vector2 c0 = nodes[e.a].p + e.d * (a0 + len * 0.5f); float yaw = atan2f(e.d.x, e.d.y);
@@ -2464,10 +3214,10 @@ static void DrawWorld(bool shadow) {
         }
         // пешеходные переходы
         for (const Node& n : nodes) {
-            if (n.adj.size() < 3 || n.border || Dist(n.p, cam) > 150.f || Dist(n.p, MON) < 40.f) continue;
+            if (n.adj.size() < 3 || n.border || Dist(n.p, cam) > (g_quality==0?65.f:150.f) || Dist(n.p, MON) < 40.f) continue;
             for (const Link& l : n.adj) {
                 Vector2 d = Norm(nodes[l.n].p - n.p), c0 = n.p + d * (n.maxhw + 3.0f); float yaw = atan2f(d.x, d.y); int N = (int)l.hw;
-                for (int k = -N; k <= N; k++) { Vector2 q = c0 + RightOf(d) * ((float)k * 0.95f); BoxW(q.x, 0.108f, q.y, yaw, 0.5f, 0.012f, 3.2f, C(232, 232, 226)); }
+                for (int k = -N; k <= N; k++) { Vector2 q = c0 + RightOf(d) * ((float)k * 0.95f); if(g_quality==0) GroundQuad(q.x,.118f,q.y,yaw,.5f,3.2f,Texture2D{},1.f,C(232,232,226)); else BoxW(q.x,0.108f,q.y,yaw,.5f,.012f,3.2f,C(232,232,226)); }
             }
         }
         { Vector2 lc = M2W(508, 330); Color fc = Mt(C(150, 152, 156), MT_METAL);       // штрафстоянка
@@ -2477,7 +3227,7 @@ static void DrawWorld(bool shadow) {
           BoxW(lc.x - 35.f, 3.4f, lc.y - 8.f, 0, 0.4f, 1.4f, 7.f, Mt(C(40, 90, 200), MT_PAINT)); }
         // разметка
         for (const Dash& d : dashes) {
-            if (Dist(d.p, cam) > 220.f) continue;
+            if (Dist(d.p, cam) > 220.f * DetailScale()) continue;
             if (d.cls == 1) {
                 BoxW(d.p.x, 0.105f, d.p.y, d.yaw, 0.18f, 0.012f, d.len - 24.f, C(230, 200, 60));
                 Vector2 r = RightOf(Fwd(d.yaw)) * 0.3f;
@@ -2485,14 +3235,17 @@ static void DrawWorld(bool shadow) {
             } else BoxW(d.p.x, 0.105f, d.p.y, d.yaw, 0.2f, 0.012f, d.len, C(226, 226, 220));
         }
     }
-    // фонари
+    DrawRoadworksDecor(cam,shadow,t);
+    if(g_quality>0) for(const Edge& e:edges) DrawStreetDetail(e,cam,shadow);
+    // фонари: сбой электроснабжения отражается на освещении игрового города
+    const bool cityLightsPowered=g_cityServices.utilities[0].outage<=0.f;
     for (const Pole& p : poles) {
         if (Dist(p.p, cam) > LIM(170.f) || !Visible(p.p, 4)) continue;
         BoxW(p.p.x, 4.f, p.p.y, 0, 0.18f, 8.f, 0.18f, Mt(C(80, 82, 88), MT_METAL));
         Vector2 o = Fwd(p.yaw) * 1.1f;
         BoxW(p.p.x + o.x, 8.0f, p.p.y + o.y, p.yaw, 0.3f, 0.2f, 1.4f, Mt(C(90, 92, 98), MT_METAL));
-        BoxW(p.p.x + o.x * 1.7f, 7.85f, p.p.y + o.y * 1.7f, p.yaw, 0.45f, 0.12f, 0.6f, Mt(C(255, 240, 190), MT_EMIS));
-        if (!shadow && g_night > 0.25f) {
+        BoxW(p.p.x + o.x * 1.7f, 7.85f, p.p.y + o.y * 1.7f, p.yaw, 0.45f, 0.12f, 0.6f, cityLightsPowered?Mt(C(255, 240, 190), MT_EMIS):Mt(C(85, 88, 91), MT_METAL));
+        if (cityLightsPowered && !shadow && g_night > 0.25f) {
             DrawCylinder(Vector3{p.p.x + o.x * 1.7f, 0.118f, p.p.y + o.y * 1.7f}, 6.5f, 6.5f, 0.01f, 18, C(255, 214, 150, 22));
             DrawCylinder(Vector3{p.p.x + o.x * 1.7f, 0.122f, p.p.y + o.y * 1.7f}, 3.6f, 3.6f, 0.01f, 16, C(255, 214, 150, 26));
         }
@@ -2505,7 +3258,7 @@ static void DrawWorld(bool shadow) {
         float d = Dist(b.c, cam); if (d > LIM(480.f) + b.r || !Visible(b.c, b.r)) continue;
         DrawBuilding(b, d);
     }
-    {
+    if(g_quality>0||Dist(MON,cam)<240.f) {
         Color st = Mt(C(190, 190, 194), MT_WALK);
         BoxW(MON.x, 0.6f, MON.y, 0, 12, 1.2f, 12, Mt(C(150, 150, 156), MT_WALK));
         BoxW(MON.x, 2.4f, MON.y, 0, 7, 2.4f, 7, st);
@@ -2570,6 +3323,17 @@ static void DrawWorld(bool shadow) {
         if (q.kind == WK_ROCKET || q.kind == WK_MANPADS) BoxW(q.p.x, q.p.y, q.p.z, atan2f(q.v.x, q.v.z), 0.22f, 0.22f, 1.1f, C(225, 225, 205));
         else BoxW(q.p.x, q.p.y, q.p.z, (float)t * 5.f, 0.25f, 0.25f, 0.25f, q.kind == WK_GRENADE ? C(60, 100, 50) : C(240, 140, 30));
     }
+    for(int i=0;i<city::Municipal::stationCount;i++)if(g_stations[i].valid){
+        float df=Dist(g_stations[i].p,cam);
+        if(df < LIM(240.f))DrawFuelStation(g_stations[i],i,df);
+    }
+    if (!shadow && HasWaypoint()) {
+        const Vector2 p = NavTargetPos();
+        if (Dist(p, cam) < 180.f) {
+            DrawCylinder(Vector3{p.x, 0.1f, p.y}, 2.4f, 2.4f, 0.12f, 18, Mt(NavColor(), MT_EMIS));
+            BoxW(p.x, 3.2f, p.y, (float)t * .45f, .35f, 6.f, .35f, Mt(NavColor(), MT_EMIS));
+        }
+    }
     g_shadowPass = false;
 }
 
@@ -2620,10 +3384,10 @@ void main() {
   float sh = 1.0;
   if (shadowOn > 0.5 && ndl > 0.0) sh = shadowAt(fragPos, N, ndl);
   vec3 hemi = mix(ambGnd, ambSky, N.y * 0.5 + 0.5);
-  float ao = (N.y < 0.6) ? mix(0.70, 1.0, smoothstep(0.0, 3.5, fragPos.y)) : 1.0;
+  float ao = (N.y < 0.6) ? mix(0.42, 1.0, smoothstep(0.0, 3.8, fragPos.y)) : 1.0;
   float n1 = vnoise(fragPos.xz * 0.9), n2 = vnoise(fragPos.xz * 5.0);
   if (code == 7) { alb *= (0.84 + 0.24 * n2) * (0.94 + 0.12 * n1); }
-  else if (code == 6) { vec2 g = abs(fract(fragPos.xz / 1.5) - 0.5); float ln = smoothstep(0.46, 0.5, max(g.x, g.y)); alb *= (1.0 - 0.22 * ln) * (0.9 + 0.2 * n2); }
+  else if (code == 6) { alb *= (0.90 + 0.15 * n2); }
   else if (code == 8) { alb *= (0.78 + 0.34 * n1) * (0.93 + 0.14 * n2); }
   else if (code == 9) { alb *= 0.74 + 0.42 * vnoise(fragPos.xz * 2.2 + vec2(fragPos.y * 1.7, 0.0)); }
   vec3 col = alb * (hemi * ao + sunCol * ndl * sh);
@@ -2632,14 +3396,14 @@ void main() {
     vec3 cell = floor(fragPos / 3.0);
     float lit = step(0.42, hash21(cell.xz * 1.37 + vec2(cell.y * 7.1, 0.0)));
     vec3 refl = ambSky * 1.4 + sunCol * pow(max(dot(reflect(-V, N), sunDir), 0.0), 30.0) * sh;
-    vec3 dayc = mix(col, refl * 0.9 + alb * 0.15, 0.5);
+    vec3 dayc = mix(col, refl * 0.48 + alb * 0.15, 0.35);
     vec3 nightc = mix(alb * 0.10, vec3(1.0, 0.78, 0.42) * 0.9, lit);
     col = mix(col, mix(dayc, nightc, night), wmask);
   }
   if (code == 1) { col = alb * (1.0 + 2.2 * night); }
   else if (code == 2 || code == 3 || code == 10) {
     vec3 H = normalize(sunDir + V);
-    float sp = pow(max(dot(N, H), 0.0), code == 2 ? 120.0 : (code == 10 ? 70.0 : 50.0));
+    float sp = pow(max(dot(N, H), 0.0), code == 2 ? 75.0 : (code == 10 ? 60.0 : 38.0));
     float k = (code == 2) ? 1.0 : ((code == 10) ? 0.9 : 0.5);
     col += sunCol * sp * sh * k;
     float fr = pow(1.0 - max(dot(N, V), 0.0), 3.0);
@@ -2648,7 +3412,10 @@ void main() {
   float dist = length(viewPos - fragPos);
   float f = 1.0 - exp(-pow(dist * fogDen, 2.0));
   col = mix(col, pow(fogCol, vec3(2.2)), clamp(f, 0.0, 1.0));
-  col *= 0.78;
+  // Warm filmic grade without flattening shadow colors.
+  col *= vec3(0.94, 0.86, 0.72);
+  float luminance = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  col = mix(vec3(luminance), col, 0.86 + night * 0.14);
   col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
   col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
   finalColor = vec4(col, 1.0);
@@ -2656,16 +3423,15 @@ void main() {
 )GLSL";
 
 static Shader g_shader;
-static bool g_shaderLoaded = false, g_shadowOk = false;
+static bool g_shaderLoaded = false, g_shadowOk = false, g_lightingAttempted=false, g_shadowAttempted=false;
 static RenderTexture2D g_shadowRT;
 static const int SHADOW_RES = 2048;
 static const float SHADOW_SPAN = 170.f;
 static int L_sunDir = -1, L_sunCol = -1, L_ambSky = -1, L_ambGnd = -1, L_view = -1, L_fogCol = -1, L_fogDen = -1, L_night = -1, L_shadowOn = -1, L_lightVP = -1, L_shadowMap = -1, L_texel = -1;
-static int g_quality = 2;                 // 0 — классика, 1 — освещение, 2 — освещение + тени
 static float A_sun[3] = {0.3f, 0.9f, 0.3f}, A_sunCol[3], A_ambSky[3], A_ambGnd[3], A_fog[3], A_fogDen = 0.0022f;
 static Vector3 A_sunRaw{0.3f, 0.9f, 0.3f};
 static Color A_skyTop{86, 140, 214, 255}, A_skyHor{206, 219, 236, 255};
-static float ClockMin() { float m = 13.f * 60.f + 20.f + g_time / 6.f + g_clockOff; return fmodf(m, 1440.f); }
+static float ClockMin() { float m = 16.f * 60.f + 20.f + g_time / 6.f + g_clockOff; return fmodf(m, 1440.f); }
 static void ClockStr(char* b, size_t n) { int m = (int)ClockMin(); snprintf(b, n, "%02d:%02d", m / 60, m % 60); }
 static float Sm(float a, float b, float x) { float t = Cl((x - a) / (b - a), 0.f, 1.f); return t * t * (3.f - 2.f * t); }
 static Vector3 V3Lerp(Vector3 a, Vector3 b, float t) { return Vector3{Lp(a.x, b.x, t), Lp(a.y, b.y, t), Lp(a.z, b.z, t)}; }
@@ -2677,24 +3443,34 @@ static void UpdateAtmosphere() {
     float day = Sm(-0.06f, 0.25f, S.y), warm = (1.f - Sm(0.05f, 0.5f, S.y)) * day;
     g_night = 1.f - Sm(-0.14f, 0.12f, S.y);
     Vector3 L = S.y > 0.0f ? S : Vector3{-S.x, -S.y, -S.z};            // источник света: солнце или луна
-    L.y = std::max(L.y, 0.28f); L = Norm3(L);
+    L.y = std::max(L.y, 0.20f); L = Norm3(L);
     A_sun[0] = L.x; A_sun[1] = L.y; A_sun[2] = L.z;
-    Vector3 sunNoon{1.0f, 0.93f, 0.82f}, sunLow{1.0f, 0.52f, 0.25f}, moon{0.16f, 0.22f, 0.38f};
-    Vector3 sc = V3Lerp(sunNoon, sunLow, warm); float si = day * 1.75f;
+    Vector3 sunNoon{1.0f, 0.86f, 0.66f}, sunLow{1.0f, 0.60f, 0.31f}, moon{0.16f, 0.22f, 0.38f};
+    Vector3 sc = V3Lerp(sunNoon, sunLow, warm); float si = day * 2.15f;
     A_sunCol[0] = sc.x * si + moon.x * g_night; A_sunCol[1] = sc.y * si + moon.y * g_night; A_sunCol[2] = sc.z * si + moon.z * g_night;
-    Vector3 skyDay{0.26f, 0.36f, 0.56f}, skyDusk{0.28f, 0.22f, 0.32f}, skyNight{0.045f, 0.065f, 0.15f};
+    Vector3 skyDay{0.36f, 0.40f, 0.45f}, skyDusk{0.32f, 0.29f, 0.30f}, skyNight{0.045f, 0.065f, 0.15f};
     Vector3 as = V3Lerp(V3Lerp(skyNight, skyDusk, Sm(-0.2f, 0.0f, S.y)), skyDay, Sm(0.0f, 0.4f, S.y));
     A_ambSky[0] = as.x; A_ambSky[1] = as.y; A_ambSky[2] = as.z;
     A_ambGnd[0] = as.x * 0.45f + 0.02f; A_ambGnd[1] = as.y * 0.42f + 0.02f; A_ambGnd[2] = as.z * 0.38f + 0.015f;
     // цвета неба (sRGB 0..255)
-    Vector3 topD{80, 136, 214}, horD{196, 214, 236}, topK{58, 52, 108}, horK{250, 150, 90}, topN{5, 8, 26}, horN{22, 28, 52};
+    Vector3 topD{115, 158, 191}, horD{235, 219, 185}, topK{58, 52, 108}, horK{248, 192, 132}, topN{5, 8, 26}, horN{22, 28, 52};
     Vector3 top = V3Lerp(V3Lerp(topN, topK, Sm(-0.25f, -0.02f, S.y)), topD, Sm(0.0f, 0.45f, S.y));
     Vector3 hor = V3Lerp(V3Lerp(horN, horK, Sm(-0.25f, -0.02f, S.y)), horD, Sm(0.02f, 0.5f, S.y));
     A_skyTop = C((int)top.x, (int)top.y, (int)top.z); A_skyHor = C((int)hor.x, (int)hor.y, (int)hor.z);
     A_fog[0] = hor.x / 255.f; A_fog[1] = hor.y / 255.f; A_fog[2] = hor.z / 255.f;
-    A_fogDen = Lp(0.0020f, 0.0030f, g_night);
+    Color overcast = Mix(C(113, 130, 149), C(32, 41, 58), g_night);
+    A_skyTop = Mix(A_skyTop, overcast, g_weatherMix * .8f);
+    A_skyHor = Mix(A_skyHor, Mix(overcast, C(177, 187, 200), .45f), g_weatherMix * .85f);
+    A_fog[0] = A_skyHor.r / 255.f; A_fog[1] = A_skyHor.g / 255.f; A_fog[2] = A_skyHor.b / 255.f;
+    for (int i = 0; i < 3; ++i) A_sunCol[i] *= 1.f - g_weatherMix * .55f;
+    A_fogDen = Lp(0.00265f, 0.0030f, g_night) + .0021f * g_rainMix;
 }
-static bool InitGraphics() {
+static bool InitLighting() {
+    if(g_lightingAttempted)return g_shaderLoaded;
+    g_lightingAttempted=true;
+    // OpenGL 2.1 builds intentionally use Raylib's default shader (GLSL 120);
+    // never try the optional GLSL 330 lighting shader on that renderer.
+    if(rlGetVersion()<RL_OPENGL_33) {g_quality=0;return false;}
     g_shader = LoadShaderFromMemory(GFX_VS, GFX_FS);
     g_shaderLoaded = (g_shader.id != rlGetShaderIdDefault());
     if (!g_shaderLoaded) { g_quality = 0; return false; }
@@ -2702,7 +3478,14 @@ static bool InitGraphics() {
     L_ambGnd = GetShaderLocation(g_shader, "ambGnd"); L_view = GetShaderLocation(g_shader, "viewPos"); L_fogCol = GetShaderLocation(g_shader, "fogCol");
     L_fogDen = GetShaderLocation(g_shader, "fogDen"); L_night = GetShaderLocation(g_shader, "night"); L_shadowOn = GetShaderLocation(g_shader, "shadowOn");
     L_lightVP = GetShaderLocation(g_shader, "lightVP"); L_shadowMap = GetShaderLocation(g_shader, "shadowMap"); L_texel = GetShaderLocation(g_shader, "texel");
-    // карта теней (как в примере raylib shaders_shadowmap)
+    float tx=1.f/(float)SHADOW_RES;SetShaderValue(g_shader,L_texel,&tx,SHADER_UNIFORM_FLOAT);
+    return true;
+}
+static bool InitShadows() {
+    if(g_shadowAttempted)return g_shadowOk;
+    g_shadowAttempted=true;
+    if(!InitLighting())return false;
+    // Only high quality allocates the shadow-map texture.
     g_shadowRT.id = rlLoadFramebuffer();
     g_shadowRT.texture.width = SHADOW_RES; g_shadowRT.texture.height = SHADOW_RES;
     if (g_shadowRT.id > 0) {
@@ -2713,9 +3496,7 @@ static bool InitGraphics() {
         g_shadowOk = rlFramebufferComplete(g_shadowRT.id);
         rlDisableFramebuffer();
     }
-    float tx = 1.f / (float)SHADOW_RES; SetShaderValue(g_shader, L_texel, &tx, SHADER_UNIFORM_FLOAT);
-    if (!g_shadowOk) g_quality = 1;
-    return true;
+    return g_shadowOk;
 }
 static Matrix MatMul(Matrix l, Matrix r) {      // как MatrixMultiply в raymath: применить l, затем r
     Matrix m;
@@ -2774,6 +3555,22 @@ static void DrawSky() {
     auto ProjDir = [&](Vector3 dir, Vector2& out) {
         if (Dot(Vector2{dir.x, dir.z}, Vector2{fwd.x, fwd.z}) * 1.f + dir.y * fwd.y <= 0.02f) return false;
         out = GetWorldToScreen(Vector3{g_cam.position.x + dir.x * 3000.f, g_cam.position.y + dir.y * 3000.f, g_cam.position.z + dir.z * 3000.f}, g_cam); return true; };
+    if (g_quality>0 && g_texCloud.id && g_night<.85f) {
+        const int count=g_quality==2?15:9;
+        for(int i=0;i<count;i++) {
+            float a=hash01(745+i*57)*2.f*PI+(float)GetTime()*.0015f;
+            float e=.11f+hash01(439+i*31)*.54f;
+            Vector3 dir{cosf(a)*cosf(e),sinf(e),sinf(a)*cosf(e)};
+            Vector2 dst;
+            if(!ProjDir(dir,dst)) continue;
+            float scale=H*(.24f+.18f*hash01(i*47+721));
+            if(dst.x< -scale||dst.x>W+scale||dst.y< -scale||dst.y>hy+scale) continue;
+            int opacity=(int)Cl((1-g_night)*(100+g_weatherMix*120.f),0.f,225.f);
+            Color tint=Mix(WHITE,C(145,152,167),g_weatherMix*.62f); tint.a=(unsigned char)opacity;
+            DrawTexturePro(g_texCloud,Rectangle{0,0,(float)g_texCloud.width,(float)g_texCloud.height},
+                           Rectangle{dst.x-scale,dst.y-scale*.28f,2*scale,scale*.56f},{0,0},0,tint);
+        }
+    }
     if (g_night > 0.2f) {       // звёзды
         for (int i = 0; i < 140; i++) {
             float a = hash01(i * 3 + 1) * 2.f * PI, e = 0.12f + hash01(i * 3 + 2) * 1.2f;
@@ -2783,7 +3580,7 @@ static void DrawSky() {
     }
     Vector2 ss;
     if (A_sunRaw.y > -0.08f && ProjDir(A_sunRaw, ss)) {      // солнце
-        float k = Cl(1.f - g_night, 0.f, 1.f);
+        float k = Cl(1.f - g_night, 0.f, 1.f) * (1.f - .92f * g_weatherMix);
         DrawCircle((int)ss.x, (int)ss.y, 90.f, C(255, 220, 160, (int)(26.f * k))); DrawCircle((int)ss.x, (int)ss.y, 45.f, C(255, 230, 180, (int)(60.f * k))); DrawCircle((int)ss.x, (int)ss.y, 17.f, C(255, 250, 230, (int)(255.f * k)));
     }
     Vector3 md{-A_sunRaw.x, -A_sunRaw.y, -A_sunRaw.z};
@@ -2801,10 +3598,31 @@ static void DrawFx() {      // полупрозрачные эффекты (бе
         else DrawSphere(f.p, 0.2f + 0.3f * k, C(200, 200, 200, (int)(180.f * (1.f - k))));
     }
 }
+static void DrawWeather() {
+    if (g_rainMix <= .01f) return;
+    const int w = GetScreenWidth(), h = GetScreenHeight();
+    DrawRectangle(0, 0, w, h, C(54, 72, 96, (int)(g_rainMix*23.f)));
+    int drops = g_quality == 0 ? 26 : g_quality == 1 ? 110 : 175;
+    for (int i=0; i<drops; ++i) {
+        float speed = 440.f + hash01(i*5+10)*460.f;
+        float x = fmodf(hash01(i*5+3)*w + g_time*(speed*.12f), (float)w);
+        float y = fmodf(hash01(i*5+4)*h + g_time*speed, (float)h);
+        DrawLineEx({x,y}, {x+3.5f,y+14.f+hash01(i*5+6)*14.f}, 1.f,
+                   C(194,217,243,(int)(g_rainMix*(42.f+hash01(i*5+7)*48.f))));
+    }
+}
 static void CycleQuality() {
-    int maxQ = !g_shaderLoaded ? 0 : (g_shadowOk ? 2 : 1);
-    g_quality = (g_quality + 1) % (maxQ + 1);
+    int next=(g_quality+1)%3;
+    if(next>0) {
+        if(!InitLighting())next=0;
+        else {
+            LoadFancyAssets();
+            if(next==2&&!InitShadows())next=0;
+        }
+    }
+    g_quality=next;
     static const char* nm[3] = {"Графика: классика", "Графика: освещение", "Графика: освещение и тени"};
+    g_settings.quality = g_quality; SaveSettings();
     Msg(nm[g_quality], 2.f);
 }
 
@@ -2812,7 +3630,7 @@ static void DrawLabels() {
     Vector3 cf{g_cam.target.x - g_cam.position.x, g_cam.target.y - g_cam.position.y, g_cam.target.z - g_cam.position.z};
     for (int i = 0; i < NPOIS; i++) {
         Vector2 w = M2W(POIS[i].px, POIS[i].py);
-        float d = Dist(w, g_cam2); if (d > 190.f) continue;
+        float d = Dist(w,g_cam2); if(d>(g_quality==0?105.f:190.f))continue;
         Vector3 wp{w.x, i == 0 ? 46.f : 14.f, w.y};
         Vector3 v{wp.x - g_cam.position.x, wp.y - g_cam.position.y, wp.z - g_cam.position.z};
         if (v.x * cf.x + v.y * cf.y + v.z * cf.z <= 0) continue;
@@ -2825,6 +3643,19 @@ static void DrawLabels() {
 // ----------------------------------------------------------------------------
 //  HUD
 // ----------------------------------------------------------------------------
+static void FuelLabels() {
+    Vector3 forward=Norm3(g_cam.target-g_cam.position);
+    for(int i=0;i<city::Municipal::stationCount;i++)if(g_stations[i].valid){
+        const auto& f=g_stations[i];float d=Dist(f.p,g_cam2);
+        if(d>145.f)continue;
+        Vector3 wp{f.p.x,6.9f,f.p.y},v=wp-g_cam.position;
+        if(v.x*forward.x+v.y*forward.y+v.z*forward.z<=0)continue;
+        Vector2 screen=GetWorldToScreen(wp,g_cam);
+        char info[110];snprintf(info,sizeof(info),"АЗС %02d  ·  %s",i+1,g_cityGov.fuel[i]<.1f?"НЕТ ТОПЛИВА":g_cityGov.fuel[i]<50.f?"МАЛО ТОПЛИВА":"ТОПЛИВО");
+        TxtC(info,screen.x,screen.y,Cl(22.f-d*.06f,15.f,22.f),g_cityGov.fuel[i]>.1f?C(82,231,192):C(255,128,98));
+    }
+}
+static Color FuelColor(int i){return g_cityGov.fuel[i]<.1f?C(235,78,67):g_cityGov.fuel[i]<50.f?C(255,184,63):C(66,206,159);}
 static void DrawMiniMap(int x, int y, int sz) {
     Vector2 pp = pl.car >= 0 ? cars[pl.car].p : pl.p;
     Vector2 pm = W2M(pp);
@@ -2838,37 +3669,97 @@ static void DrawMiniMap(int x, int y, int sz) {
                        Rectangle{cx, cy, g_mapTex.width * S, g_mapTex.height * S}, Vector2{pm.x * S, pm.y * S}, rot, WHITE);
     }
     float th = rot * DEG2RAD, cs = cosf(th), sn = sinf(th), cx = x + sz * 0.5f, cy = y + sz * 0.5f;
-    auto Mark = [&](Vector2 w, Color c, float r) {
+    auto Project = [&](Vector2 w) {
         Vector2 m = W2M(w); float dx = (m.x - pm.x) * S, dy = (m.y - pm.y) * S;
-        DrawCircle((int)(cx + dx * cs - dy * sn), (int)(cy + dx * sn + dy * cs), r, c);
+        return Vector2{cx + dx * cs - dy * sn, cy + dx * sn + dy * cs};
     };
+    auto Mark = [&](Vector2 w, Color c, float r) {
+        Vector2 p = Project(w); DrawCircleV(p, r, c);
+    };
+    if (HasWaypoint()) {
+        Vector2 last = Project(NavPlayer());
+        for (int node : g_navRoute.nodes) {
+            Vector2 point = Project(nodes[node].p);
+            DrawLineEx(last, point, 6.f, C(20,35,48)); DrawLineEx(last, point, 3.f, NavColor());
+            last = point;
+        }
+        if(g_fuelTarget>=0)DrawLineEx(last,Project(NavTargetPos()),3.f,NavColor());
+        Mark(NavTargetPos(), NavColor(), 7.f);
+    }
+    for(int i=0;i<(int)edges.size();++i)if(RoadRepairBlocked(i)) {
+        const Edge& e=edges[i];Vector2 a=Project(nodes[e.a].p),b=Project(nodes[e.b].p);
+        DrawLineEx(a,b,5.f,C(190,72,37)); DrawLineEx(a,b,2.f,C(245,186,63));
+        DrawCircleV((a+b)*.5f,4.f,C(38,81,173));
+    }
     for (const Pickup& k : picks) Mark(k.p, C(60, 200, 90), 3.f);
     for (const Evt& e : g_evts) Mark(e.c, C(255, 220, 60), 7.f);
     if (g_duty && g_task.active) Mark(g_task.pos, C(255, 230, 60), 7.f);
     Mark(g_lotPos, C(120, 140, 255), 5.f);
+    for(int i=0;i<city::Municipal::stationCount;i++)if(g_stations[i].valid) {
+        Vector2 st=Project(g_stations[i].p);DrawCircleV(st,7.f,C(24,40,52));DrawCircleV(st,4.f,FuelColor(i));
+    }
     for (const Car& c : cars) if (IsPol(c.type) && (c.mode == M_CHASE || pl.wanted > 0)) Mark(c.p, ((int)(g_time * 4) & 1) ? C(255, 50, 50) : C(60, 90, 255), 4.5f);
     EndScissorMode();
     DrawTriangle(Vector2{cx, cy - 9}, Vector2{cx - 6, cy + 7}, Vector2{cx + 6, cy + 7}, C(255, 255, 255));
     DrawTriangle(Vector2{cx, cy - 9}, Vector2{cx + 6, cy + 7}, Vector2{cx - 6, cy + 7}, C(255, 255, 255));
     DrawRectangleLinesEx(Rectangle{(float)x - 4, (float)y - 4, (float)sz + 8, (float)sz + 8}, 3, C(240, 240, 240));
-    Txt("С", cx - 5, (float)y + 2, 18, C(255, 80, 80));
+    Vector2 north{sn, -cs};
+    DrawCircleV({cx + north.x*(sz*.44f), cy + north.y*(sz*.44f)}, 12.f, C(20,30,40,220));
+    TxtC("С", cx + north.x*(sz*.44f), cy + north.y*(sz*.44f)-9.f, 16, WHITE, false);
 }
 
 static void DrawBigMap() {
-    int W = GetScreenWidth(), H = GetScreenHeight();
-    DrawRectangle(0, 0, W, H, C(0, 0, 0, 200));
-    if (!g_mapTex.id) return;
-    float s = std::min((float)(W - 80) / g_mapTex.width, (float)(H - 120) / g_mapTex.height);
-    float w = g_mapTex.width * s, h = g_mapTex.height * s, x0 = (W - w) * 0.5f, y0 = (H - h) * 0.5f + 10;
-    DrawTexturePro(g_mapTex, Rectangle{0, 0, (float)g_mapTex.width, (float)g_mapTex.height}, Rectangle{x0, y0, w, h}, Vector2{0, 0}, 0, WHITE);
-    DrawRectangleLinesEx(Rectangle{x0, y0, w, h}, 3, WHITE);
-    Vector2 pp = pl.car >= 0 ? cars[pl.car].p : pl.p; Vector2 m = W2M(pp);
-    Vector2 f = Fwd(pl.car >= 0 ? cars[pl.car].yaw : pl.yaw);
-    float px = x0 + m.x * s, py = y0 + m.y * s;
-    DrawCircle((int)px, (int)py, 8, C(255, 60, 60)); DrawCircle((int)px, (int)py, 4, WHITE);
-    DrawLineEx(Vector2{px, py}, Vector2{px + f.x * 26, py + f.y * 26}, 4, C(255, 60, 60));
-    for (const Car& c : cars) if (IsPol(c.type) && pl.wanted > 0) { Vector2 q = W2M(c.p); DrawCircle((int)(x0 + q.x * s), (int)(y0 + q.y * s), 5, ((int)(g_time * 4) & 1) ? C(255, 50, 50) : C(60, 90, 255)); }
-    TxtC("КАРТА ГОРОДА  —  M, чтобы закрыть", W * 0.5f, y0 - 44, 28, WHITE);
+    const int W = GetScreenWidth(), H = GetScreenHeight();
+    DrawRectangle(0, 0, W, H, C(8, 13, 23, 249));
+    auto layout = city::fitMap((float)W,(float)H,MAPW,MAPH);
+    Rectangle map{layout.x,layout.y,layout.w,layout.h};
+    auto Project = [&](Vector2 p) { Vector2 m=W2M(p); return Vector2{map.x+m.x/MAPW*map.width,map.y+m.y/MAPH*map.height}; };
+    if (g_mapTex.id) DrawTexturePro(g_mapTex, {0,0,(float)g_mapTex.width,(float)g_mapTex.height}, map, {0,0},0,WHITE);
+    else {
+        DrawRectangleRec(map,C(31,43,56));
+        for (const Edge& e:edges) DrawLineEx(Project(nodes[e.a].p),Project(nodes[e.b].p),2.f,C(105,128,143));
+    }
+    DrawRectangleLinesEx(map, 2, C(85,109,128));
+    Vector2 mouse=GetMousePosition();
+    if (city::mapContains(layout,mouse.x,mouse.y) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !g_delivery) {
+        Vector2 p=M2W((mouse.x-map.x)/map.width*MAPW,(mouse.y-map.y)/map.height*MAPH);
+        int station=NearestFuelStation(p);
+        if(station>=0&&Dist(g_stations[station].p,p)<20.f)SetFuelWaypoint(station);
+        else SetWaypoint(NearestDestination(p));
+    }
+    if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && !g_delivery) ClearWaypoint();
+    BeginScissorMode((int)map.x, (int)map.y, (int)map.width, (int)map.height);
+    if (HasWaypoint()) {
+        Vector2 last=Project(NavPlayer());
+        for (int n:g_navRoute.nodes) {
+            Vector2 point=Project(nodes[n].p);
+            DrawLineEx(last,point,8,C(15,35,48,230)); DrawLineEx(last,point,4,NavColor());
+            last=point;
+        }
+        if(g_fuelTarget>=0)DrawLineEx(last,Project(NavTargetPos()),4,NavColor());
+        Vector2 mark=Project(NavTargetPos());
+        DrawCircleV(mark,11,C(13,45,52)); DrawCircleV(mark,7,NavColor()); DrawCircleLines((int)mark.x,(int)mark.y,11,WHITE);
+    }
+    for(int i=0;i<city::Municipal::stationCount;i++)if(g_stations[i].valid) {
+        Vector2 q=Project(g_stations[i].p);DrawRectangleRounded({q.x-18,q.y-10,36,20},.35f,4,C(15,35,48));
+        TxtC("АЗС",q.x,q.y-8,14,FuelColor(i),false);
+    }
+    for(int i=0;i<(int)edges.size();++i)if(RoadRepairBlocked(i)) {
+        const Edge& e=edges[i];Vector2 a=Project(nodes[e.a].p),b=Project(nodes[e.b].p),q=(a+b)*.5f;
+        DrawLineEx(a,b,7.f,C(122,40,25));DrawLineEx(a,b,4.f,C(237,118,53));
+        DrawRectangleRounded({q.x-18,q.y-10,36,20},.35f,4,C(28,66,146));
+        TxtC("ДПС",q.x,q.y-8,14,WHITE,false);
+    }
+    Vector2 pp=Project(NavPlayer()), f=Fwd(pl.car>=0?cars[pl.car].yaw:pl.yaw);
+    DrawCircleV(pp,9,C(20,30,50)); DrawCircleV(pp,5,WHITE); DrawLineEx(pp,pp+f*20,3,C(255,170,55));
+    EndScissorMode();
+    Txt("ЛИПЕЦК / НАВИГАТОР", map.x, map.y-45, 28, WHITE, false);
+    TxtR("ПАУЗА", map.x+map.width, map.y-40, 18, NavColor(), false);
+    char info[110];
+    if (HasWaypoint()) snprintf(info,sizeof(info),"%s • маршрут %.0f м%s",g_delivery?"ДОСТАВКА":g_fuelTarget>=0?"АЗС":"МЕТКА",NavDistance(),g_delivery?"  •  J — отменить после закрытия":"");
+    else snprintf(info,sizeof(info),"Нажмите на карту, чтобы выбрать ближайшую дорогу");
+    TxtC(Ell(info,(float)W-30,20).c_str(), W*.5f, map.y+map.height+12,20,NavColor(),false);
+    TxtC(g_delivery?"M / Esc — вернуться к доставке":"ЛКМ — поставить метку   ·   ПКМ — убрать   ·   M / Esc — закрыть", W*.5f, map.y+map.height+38,18,WHITE,false);
 }
 
 static void DrawHUD() {
@@ -2877,6 +3768,18 @@ static void DrawHUD() {
     // миникарта
     int ms = (int)Cl(H * 0.26f, 170.f, 300.f);
     DrawMiniMap(24, H - ms - 70, ms);
+    char localClock[16]; ClockStr(localClock, sizeof(localClock));
+    char weather[100]; snprintf(weather,sizeof(weather),"%s  •  %s",localClock, WEATHER_NAMES[g_weather]);
+    DrawRectangleRounded({20.f,(float)(H-ms-106),(float)ms+8,28.f},.2f,4,C(18,27,42,235));
+    Txt(weather,28,(float)(H-ms-103),17,WHITE,false);
+    if (HasWaypoint()) {
+        char nav[128];
+        if (g_delivery) snprintf(nav,sizeof(nav),"Курьер • %.0f м • %d ₽",NavDistance(),g_deliveryReward);
+        else snprintf(nav,sizeof(nav),"GPS • %.0f м",NavDistance());
+        float panelW=std::min(350.f,(float)W*.43f);
+        DrawRectangleRounded({20.f,(float)(H-ms-146),panelW,32.f},.2f,4,C(12,40,48,240));
+        Txt(Ell(nav,panelW-16,18).c_str(),28,(float)(H-ms-142),18,NavColor(),false);
+    }
     // здоровье
     float bw = (float)ms + 8;
     DrawRectangle(20, H - 56, (int)bw, 26, C(20, 20, 24, 220));
@@ -2917,19 +3820,49 @@ static void DrawHUD() {
     if (pl.car >= 0) {
         const Car& c = cars[pl.car];
         snprintf(b, sizeof(b), "%d км/ч", (int)(fabsf(c.speed) * 3.6f));
-        TxtR(b, W - 28, H - 96, 54, WHITE);
-        TxtR(CT[c.type].name, W - 28, H - 150, 26, C(220, 220, 230));
+        float panelW = 242.f, panelH = 156.f, px = W-panelW-18.f, py=H-panelH-18.f;
+        DrawRectangleRounded({px,py,panelW,panelH},.16f,7,C(15,24,39,235));
+        TxtR(CT[c.type].name,px+panelW-13,py+8,18,C(186,201,220),false);
+        TxtR(b,px+panelW-13,py+30,39,WHITE,false);
+        DrawRectangleRounded({px+14,py+86,panelW-28,8},1.f,4,C(55,69,87));
+        if (fabsf(c.speed) > .05f) DrawRectangleRounded({px+14,py+86,(panelW-28)*Cl(fabsf(c.speed)*3.6f/160.f,0.f,1.f),8},1.f,4,NavColor());
+        snprintf(b,sizeof(b),"Состояние: %d%%",(int)Cl(c.hp,0.f,100.f));
+        Txt(b,px+14,py+98,14,C(184,200,220),false);
+        int fuelPercent=(int)(100.f*Cl(c.fuel/TankCapacity(c),0.f,1.f));
+        snprintf(b,sizeof(b),"Топливо %.1f / %.0f л",c.fuel,TankCapacity(c));
+        Color fc=fuelPercent<15?C(255,123,75):C(110,220,172);
+        Txt(b,px+14,py+119,16,fc,false);
+        DrawRectangleRounded({px+14,py+140,panelW-28,7},1.f,4,C(60,73,91));
+        if(fuelPercent>0)DrawRectangleRounded({px+14,py+140,(panelW-28)*(fuelPercent/100.f),7},1.f,4,fc);
+        int st=NearestFuelStation(c.p);
+        if(st>=0&&Dist(c.p,g_stations[st].p)<20.f){
+            char stationInfo[120];snprintf(stationInfo,sizeof(stationInfo),"АЗС %02d  •  %d ₽/л  •  %.0f л в наличии",st+1,g_cityGov.unitPrice(),g_cityGov.fuel[st]);
+            TxtC(stationInfo,W*.5f,H*.68f,22,FuelColor(st));
+            TxtC("U — заправить автомобиль",W*.5f,H*.72f,23,WHITE);
+        }
     }
     // подсказки
     if (pl.car < 0) {
         int i = FindEnterCar();
         if (i >= 0) { snprintf(b, sizeof(b), "F — сесть в «%s»", CT[cars[i].type].name); TxtC(b, W * 0.5f, H * 0.78f, 30, WHITE); }
     } else TxtC("F — выйти из машины", W * 0.5f, H - 60, 22, C(230, 230, 230, 190));
-    if (g_msgT > 0 && g_msg[0]) TxtC(g_msg, W * 0.5f, H * 0.14f, 34, C(255, 255, 255, (int)Cl(g_msgT * 255.f, 0.f, 255.f)));
+    if (g_msgT > 0 && g_msg[0]) {
+        float msgSize=std::min(34.f,W*.027f);
+        TxtC(Ell(g_msg,W-32.f,msgSize).c_str(),W*.5f,H*.14f,msgSize,C(255,255,255,(int)Cl(g_msgT*255.f,0.f,255.f)));
+    }
     if (pl.bustT > 0.1f) { DrawRectangle(W / 2 - 150, (int)(H * 0.7f), 300, 14, C(20, 20, 24, 220)); DrawRectangle(W / 2 - 148, (int)(H * 0.7f) + 2, (int)(296 * Cl(pl.bustT / 3.f, 0, 1)), 10, C(80, 120, 255)); TxtC("ВАС ЗАДЕРЖИВАЮТ!", W * 0.5f, H * 0.7f - 34, 26, C(120, 160, 255)); }
+    if (g_settings.fpsCounter) {
+        char perf[60]; snprintf(perf,sizeof(perf),"FPS %d  /  %s", GetFPS(),QUALITY_NAMES[g_quality]);
+        Txt(perf,24,18,18,NavColor());
+    }
+    if(!g_phone&&!g_help&&!g_duty&&!g_delivery)Txt("J — доставка · M — GPS · L — мэрия",24,H*.055f+20,17,C(238,242,250,195));
+    if(g_mayor&&!g_phone){
+        char b2[130];snprintf(b2,sizeof(b2),"МЭР  •  бюджет %.0f ₽  •  рейтинг %.0f%%",g_cityGov.treasury,g_cityGov.approval);
+        TxtC(b2,W*.5f,H-27,19,C(104,224,190));
+    }
     if (g_help) {
-        const char* L[] = {"WASD — ходьба / руль", "Мышь — камера", "Shift — бег / ускорение", "Пробел — прыжок / ручник", "ЛКМ — огонь / удар", "Колесо мыши, 1-0 — оружие", "F — сесть / выйти", "P — телефон (звонки, SMS, камера)", "B — взятка полицейскому рядом", "M — карта,  H — подсказки", "Esc — меню,  F11 — экран"};
-        for (int i = 0; i < 11; i++) Txt(L[i], 24, 20.f + i * 26.f, 20, C(255, 255, 255, 210));
+        const char* L[] = {"WASD — ходьба / руль", "Мышь — камера", "Shift — бег / ускорение", "Пробел — прыжок / ручник", "ЛКМ — огонь / удар", "Колесо мыши, 1-0 — оружие", "F — сесть / выйти", "P — телефон (звонки, SMS, камера)", "B — взятка полицейскому рядом", "M — GPS, J — доставка", "Y — погода, G — графика", "L — мэрия, U — заправка", "F4/F5/F6 — радио (вкл., назад, далее)", "F7/F8 — звук, F9 — громкость радио", "Esc — меню, F11 — экран"};
+        for (int i = 0; i < (int)(sizeof(L)/sizeof(L[0])); i++) Txt(L[i], 24, 20.f + i * 26.f, 20, C(255, 255, 255, 210));
     }
     DrawJobHud();
     // названия мест
@@ -3087,13 +4020,20 @@ static void UpdatePhoneLogic(float dt) {
 }
 
 // ---- камера телефона -----------------------------------------------------------------
+static bool CaptureExists(const char* path) {
+    std::error_code ec;
+    bool exists=std::filesystem::exists(path,ec);
+    return exists || bool(ec);
+}
 static void StopRec() {
     if (!g_rec) return;
     g_rec = false;
     if (g_recVid.frames.empty()) return;
-    Video v; v.frames = g_recVid.frames; g_recVid.frames.clear();
-    v.tex = LoadTextureFromImage(v.frames[0]);
-    char fn[64]; snprintf(fn, sizeof(fn), "GTA_Lipetsk_video_%03d.avi", ++g_videoN); v.file = fn;
+    Video v; v.frames = std::move(g_recVid.frames); g_recVid.frames.clear();
+    v.file = city::nextCaptureName(g_videoN,"video","avi",CaptureExists);
+    if(v.file.empty()) { for(Image& im:v.frames) UnloadImage(im); Msg("Не удалось выбрать имя видео",3.f); return; }
+    const char* fn=v.file.c_str();
+    bool saved=false;
     // несжатый AVI (RGB24), открывается в VLC
     {
         const int w = v.frames[0].width, h = v.frames[0].height, n = (int)v.frames.size(); const unsigned fsz = (unsigned)(w * 3 * h);
@@ -3121,28 +4061,37 @@ static void StopRec() {
         fcc("idx1"); u32((unsigned)n * 16);
         for (int f = 0; f < n; f++) { fcc("00db"); u32(0x10); u32(offs[f]); u32(fsz); }
         patch(riffSz, (unsigned)(o.size() - 8));
-        FILE* fp = fopen(fn, "wb"); if (fp) { fwrite(o.data(), 1, o.size(), fp); fclose(fp); }
+        FILE* fp = fopen(fn, "wb");
+        if (fp) { bool wrote=fwrite(o.data(),1,o.size(),fp)==o.size(); saved=fclose(fp)==0 && wrote; }
     }
-    g_videos.push_back(v);
+    if(!saved) {
+        for(Image& im:v.frames) UnloadImage(im);
+        Msg("Не удалось сохранить видео. Проверьте свободное место",3.5f); return;
+    }
+    v.tex=LoadTextureFromImage(v.frames[0]);
+    g_videos.push_back(std::move(v));
     while (g_videos.size() > 3) { for (Image& im : g_videos[0].frames) UnloadImage(im); UnloadTexture(g_videos[0].tex); g_videos.erase(g_videos.begin()); }
-    char b[120]; snprintf(b, sizeof(b), "Видео сохранено: %s (и в галерее)", fn); Msg(b, 3.5f);
+    char b[120]; snprintf(b, sizeof(b), "Видео сохранено: %s (и в галерее)", g_videos.back().file.c_str()); Msg(b, 3.5f);
 }
 static void CaptureFrames() {     // вызывается после EndMode3D — до HUD, чтобы кадр был чистым
     if (g_wantPhoto) {
         g_wantPhoto = false;
         Image img = LoadImageFromScreen();
-        char fn[64]; snprintf(fn, sizeof(fn), "GTA_Lipetsk_photo_%03d.png", ++g_photoN);
-        ExportImage(img, fn);
-        ImageResize(&img, 320, 180);
-        Photo ph; ph.tex = LoadTextureFromImage(img); ph.file = fn; UnloadImage(img);
-        g_photos.push_back(ph);
-        while (g_photos.size() > 18) { UnloadTexture(g_photos[0].tex); g_photos.erase(g_photos.begin()); }
-        g_flash = 1.f; char b[120]; snprintf(b, sizeof(b), "Фото сохранено: %s", fn); Msg(b, 2.5f);
+        auto file=city::nextCaptureName(g_photoN,"photo","png",CaptureExists);
+        if(img.data && !file.empty() && ExportImage(img,file.c_str())) {
+            ImageResize(&img, 320, 180);
+            Photo ph; ph.tex=LoadTextureFromImage(img); ph.file=file;
+            g_photos.push_back(ph);
+            while(g_photos.size()>18) { UnloadTexture(g_photos[0].tex); g_photos.erase(g_photos.begin()); }
+            g_flash=1.f; char b[120]; snprintf(b,sizeof(b),"Фото сохранено: %s",file.c_str()); Msg(b,2.5f);
+        } else Msg("Не удалось сохранить фото. Проверьте свободное место",3.f);
+        if(img.data) UnloadImage(img);
     }
     if (g_rec && g_recAcc >= 1.f / VID_FPS) {
         g_recAcc -= 1.f / VID_FPS;
-        Image img = LoadImageFromScreen(); ImageResize(&img, 480, 270);
-        g_recVid.frames.push_back(img);
+        Image img = LoadImageFromScreen(); if (img.data) {
+            ImageResize(&img, 480, 270); g_recVid.frames.push_back(img);
+        }
     }
 }
 static void UpdateCameraApp(float dt) {
@@ -3199,6 +4148,8 @@ static void NetGo(const std::string& url) {
     else if (Has(low, "штраф") || Has(low, "гос")) g_netPage = 3;
     else if (Has(low, "карт") || Has(low, "map")) g_netPage = 4;
     else if (Has(low, "страх") || Has(low, "осаго") || Has(low, "каско")) g_netPage = 6;
+    else if (Has(low,"мэр")||Has(low,"администрац")) g_netPage=8;
+    else if (Has(low,"азс")||Has(low,"бензин")||Has(low,"топлив")||Has(low,"заправ"))g_netPage=9;
     else if (Has(low, "работ") || Has(low, "ваканс") || Has(low, "hh")) g_netPage = 7;
     else { g_query = url; g_netPage = 5; }
 }
@@ -3331,9 +4282,9 @@ static void DrawPhone() {
         Txt("Интернет внутри игры (без сети)", px + 16, py + ph - 86, 14, C(130, 136, 150), false);
         if (g_netPage == 0) {
             TxtC("Липецк.Поиск", px + pw * 0.5f, y + 10, 34, C(220, 60, 40), false);
-            const char* nm[6] = {"Новости", "Магазин", "Госуслуги", "Карта", "Страховка", "Работа"}; const char* go[6] = {"новости", "магазин", "штраф", "карта", "страховка", "работа"};
-            for (int i = 0; i < 6; i++) if (Btn(px + 24 + (i % 2) * 166, y + 64 + (i / 2) * 62, 156, 52, nm[i], 22, C(70, 90, 150))) { g_url = go[i]; NetGo(g_url); }
-            DrawWrapped("Подсказка: «магазин», «штраф», «страховка», «работа» или любой запрос.", px + 24, y + 258, pw - 48, 18, C(90, 100, 120));
+            const char* nm[8] = {"Новости", "Магазин", "Госуслуги", "Карта", "Страховка", "Работа", "Мэрия", "АЗС"}; const char* go[8] = {"новости", "магазин", "штраф", "карта", "страховка", "работа","мэрия","азс"};
+            for (int i = 0; i < 8; i++) if (Btn(px + 24 + (i % 2) * 166, y + 64 + (i / 2) * 62, 156, 52, nm[i], 22, C(70, 90, 150))) { g_url = go[i]; NetGo(g_url); }
+            DrawWrapped("Подсказка: «магазин», «штраф», «страховка», «работа» или любой запрос.", px + 24, y + 320, pw - 48, 18, C(90, 100, 120));
         } else if (g_netPage == 1) {
             Txt("Липецк. Новости", px + 16, y, 26, C(30, 30, 40), false); y += 44;
             char b[200]; int alive = 0; for (const SecCam& c : g_cams) if (c.alive) alive++;
@@ -3343,7 +4294,12 @@ static void DrawPhone() {
             else if (pl.wanted >= 3) L.push_back("Для Липецкой области объявлен жёлтый уровень: воздушная опасность.");
             snprintf(b, sizeof(b), "Работает камер «Безопасный город»: %d из %d.", alive, (int)g_cams.size()); L.push_back(b);
             for (const Evt& e : g_evts) if (e.active) L.push_back(std::string("В районе «") + NearestPoi(e.c) + "»: " + EVT_NAMES[e.type] + ". Улицы перекрыты, территория оцеплена.");
-            L.push_back("Пробки на проспекте Победы: 3 балла. Погода: +4, облачно.");
+            snprintf(b,sizeof(b),"АЗС города: %s. Средняя цена %d ₽/л.",SUPPLY_NAMES[(int)g_cityGov.supply],g_cityGov.unitPrice()); L.push_back(b);
+            snprintf(b,sizeof(b),"Городской бюджет %.0f ₽. Рейтинг управления %.0f%%.",g_cityGov.treasury,g_cityGov.approval);L.push_back(b);
+            snprintf(b,sizeof(b),"ЖКХ: доступность %.0f%%, активных сбоев %d, индекс обращений %.0f/100.",g_cityServices.averageAvailability(),g_cityServices.outages(),g_cityServices.complaints);L.push_back(b);
+            if(g_cityServices.protestActive)L.push_back("Жители выражают недовольство. Администрация рассматривает обращения.");
+
+            L.push_back(std::string("Погода в игре: ")+WEATHER_NAMES[g_weather]+".");
             for (const std::string& s : L) { y += DrawWrapped("• " + s, px + 16, y, pw - 32, 19, C(30, 30, 40)) + 10; }
         } else if (g_netPage == 2) {
             Txt("Магазин «Стрелок»", px + 16, y, 24, C(30, 30, 40), false); y += 40;
@@ -3404,6 +4360,23 @@ static void DrawPhone() {
                 if (g_job != j && Btn(px + pw - 120, y + 2, 106, 36, "Устроиться", 15, C(60, 120, 220))) HireJob(j);
                 y += 56;
             }
+        } else if(g_netPage==8){
+            Txt("Администрация города",px+16,y,23,C(30,40,55),false);y+=40;
+            char b[130];snprintf(b,sizeof(b),"Бюджет %.0f ₽ • рейтинг %.0f%%",g_cityGov.treasury,g_cityGov.approval);
+            Txt(b,px+16,y,17,C(30,80,70),false);y+=35;
+            if(Btn(px+14,y,pw-28,52,"Открыть панель мэра",20,C(27,139,135))){ClosePhone();ToggleMayorPanel(true);}
+            DrawWrapped("Здесь доступны работа мэра и управление игровой экономикой, транспортом, благоустройством и запасом топлива.",px+16,y+70,pw-32,18,C(75,90,110));
+        } else if(g_netPage==9){
+            Txt("Заправки города",px+16,y,25,C(30,40,55),false);y+=35;
+            char b[110];snprintf(b,sizeof(b),"%s • %d ₽/л",SUPPLY_NAMES[(int)g_cityGov.supply],g_cityGov.unitPrice());
+            Txt(b,px+16,y,17,C(40,110,85),false);y+=38;
+            for(int i=0;i<city::Municipal::stationCount;i++)if(g_stations[i].valid){
+                snprintf(b,sizeof(b),"%s",STATION_NAMES[i]);Txt(b,px+16,y,18,C(30,40,55),false);
+                snprintf(b,sizeof(b),"%.0f л  •  %.0f м",g_cityGov.fuel[i],Dist(PlayerPos(),g_stations[i].p));Txt(b,px+16,y+26,16,C(40,95,85),false);
+                if(Btn(px+pw-116,y,103,43,"GPS",18,C(29,130,133))){if(SetFuelWaypoint(i))ClosePhone();else Msg("Сначала завершите текущий заказ",2.5f);}
+                y+=72;
+            }
+            DrawWrapped("Остановите автомобиль у колонки и нажмите U.",px+16,y+12,pw-32,18,C(75,90,110));
         } else {
             Txt(Ell("Результаты: " + g_query, pw - 30, 22).c_str(), px + 16, y, 22, C(30, 30, 40), false); y += 46;
             if (Btn(px + 16, y, pw - 32, 52, "lipetsk.ru — Официальный сайт города", 18, C(235, 238, 246), C(30, 30, 40))) { g_netPage = 1; }
@@ -3492,26 +4465,29 @@ static void DrawFit(Texture2D blur, Texture2D tex, float dim) {
     if (dim > 0) DrawRectangle(0, 0, W, H, C(0, 0, 0, (int)(dim * 255)));
 }
 
-enum { A_PLAY, A_NEW, A_CTRL, A_QUIT };
+enum { A_PLAY, A_NEW, A_CTRL, A_SETTINGS, A_QUIT };
 struct MenuItem { const char* t; int id; };
 static int g_menuSel = 0;
 
+static int g_windowW = 960, g_windowH = 540;
 static void ToggleFS() {
-    if (IsWindowFullscreen()) { ToggleFullscreen(); SetWindowSize(1280, 720); }
-    else { int m = GetCurrentMonitor(); SetWindowSize(GetMonitorWidth(m), GetMonitorHeight(m)); ToggleFullscreen(); }
+    if (IsWindowFullscreen()) { ToggleFullscreen(); SetWindowSize(g_windowW, g_windowH); }
+    else { g_windowW = GetScreenWidth(); g_windowH = GetScreenHeight(); int m = GetCurrentMonitor(); SetWindowSize(GetMonitorWidth(m), GetMonitorHeight(m)); ToggleFullscreen(); }
+    g_settings.fullscreen = IsWindowFullscreen(); SaveSettings();
 }
 
 static int UpdateMenu() {
     std::vector<MenuItem> items;
     if (g_inGame) { items.push_back({"ПРОДОЛЖИТЬ", A_PLAY}); items.push_back({"НОВАЯ ИГРА", A_NEW}); }
     else items.push_back({"ИГРАТЬ", A_NEW});
-    items.push_back({"УПРАВЛЕНИЕ", A_CTRL}); items.push_back({"ВЫХОД", A_QUIT});
+    items.push_back({"НАСТРОЙКИ", A_SETTINGS}); items.push_back({"УПРАВЛЕНИЕ", A_CTRL}); items.push_back({"ВЫХОД", A_QUIT});
     int W = GetScreenWidth(), H = GetScreenHeight(), n = (int)items.size();
     DrawFit(g_menuBlur, g_menuTex, 0.f);
-    float pw = 380.f, side = (W - H) * 0.5f, px;
+    g_menuSel = std::clamp(g_menuSel, 0, n-1);
+    float pw = std::min(380.f, W*.52f), side = (W - H) * 0.5f, px;
     if (side >= pw + 40.f) px = (W + H) * 0.5f + (side - pw) * 0.5f;
     else { px = W - pw - 24.f; DrawRectangle((int)px - 20, 0, (int)pw + 44, H, C(0, 0, 0, 150)); }
-    float bh = 64.f, gap = 16.f, y0 = H * 0.5f - (n * (bh + gap)) * 0.5f;
+    float bh = std::min(64.f,(H-90.f)/n-10.f), gap = 10.f, y0 = H * 0.5f - (n * (bh + gap)) * 0.5f;
     Vector2 mp = GetMousePosition(); int act = -1;
     if (IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S)) g_menuSel = (g_menuSel + 1) % n;
     if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W)) g_menuSel = (g_menuSel + n - 1) % n;
@@ -3522,7 +4498,7 @@ static int UpdateMenu() {
         bool sel = g_menuSel == i;
         DrawRectangleRec(r, sel ? C(255, 200, 30, 240) : C(20, 20, 26, 215));
         DrawRectangleLinesEx(r, 3, sel ? C(255, 255, 255) : C(255, 200, 30));
-        TxtC(items[i].t, r.x + r.width * 0.5f, r.y + 14, 34, sel ? C(20, 20, 24) : C(255, 255, 255));
+        TxtC(items[i].t, r.x + r.width * 0.5f, r.y + (bh-30.f)*.5f, std::min(32.f,bh*.65f), sel ? C(20, 20, 24) : C(255, 255, 255));
         if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) act = items[i].id;
     }
     if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)) act = items[g_menuSel].id;
@@ -3530,15 +4506,258 @@ static int UpdateMenu() {
     return act;
 }
 
+static const char* RepairName(city::RepairState s) {
+    switch(s) {
+        case city::RepairState::Active:return "В ремонте";
+        case city::RepairState::Paused:return "Приостановлен";
+        case city::RepairState::Ready:return "Готов к открытию";
+        case city::RepairState::Complete:return "Открыт после ремонта";
+        default:return "Доступен";
+    }
+}
+static Color RepairColor(city::RepairState s) {
+    if(s==city::RepairState::Complete)return C(75,205,158);
+    if(s==city::RepairState::Paused)return C(201,153,86);
+    if(s==city::RepairState::Ready)return C(87,165,240);
+    if(s==city::RepairState::Active)return C(248,135,57);
+    return C(145,164,179);
+}
+static void DrawRoadworksPanel() {
+    int W=GetScreenWidth(),H=GetScreenHeight();
+    float z=Cl(std::min(W/1280.f,H/720.f),.60f,1.25f), m=20*z;
+    const Color light=C(227,240,247), secondary=C(143,171,189), card=C(29,48,66,249);
+    DrawRectangle(0,0,W,H,C(7,15,27,249));
+    DrawRectangleRounded({m,m,W-2*m,H-2*m},.045f,8,C(16,29,44));
+    Txt("ДОРОЖНЫЕ РАБОТЫ / ДПС",m+18*z,m+17*z,30*z,light,false);
+    Txt("Выберите участок на карте. ДПС автоматически направляет движение в объезд.",m+20*z,m+54*z,16*z,secondary,false);
+    if(Btn(W-m-160*z,m+18*z,142*z,35*z,"Назад",17*z,C(45,76,98))) {g_roadworksPanel=false;return;}
+    // Fit map into the left card; the nearest edge is selected only on a real click.
+    float mapW=std::min((W-2*m)*.56f,(H-2*m-110*z)*MAPW/MAPH), mapH=mapW*MAPH/MAPW;
+    Rectangle map{m+18*z,m+90*z,mapW,mapH};
+    auto Project=[&](Vector2 p){Vector2 q=W2M(p);return Vector2{map.x+q.x/MAPW*map.width,map.y+q.y/MAPH*map.height};};
+    if(g_mapTex.id)DrawTexturePro(g_mapTex,{0,0,(float)g_mapTex.width,(float)g_mapTex.height},map,{0,0},0,WHITE);
+    else DrawRectangleRec(map,C(31,43,56));
+    Vector2 mouse=GetMousePosition();
+    if(CheckCollisionPointRec(mouse,map)&&IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        float best=15*z;int pick=-1;
+        for(int i=0;i<(int)edges.size();++i) {
+            const Edge& e=edges[i];
+            float d=DistSeg(mouse,Project(nodes[e.a].p),Project(nodes[e.b].p),nullptr);
+            if(d<best){best=d;pick=i;}
+        }
+        if(pick>=0)g_roadworkSelected=pick;
+    }
+    for(int i=0;i<(int)edges.size();++i) {
+        const Edge& e=edges[i];auto state=g_roadworks.sites[i].state;
+        Vector2 a=Project(nodes[e.a].p),b=Project(nodes[e.b].p);
+        if(i==g_roadworkSelected)DrawLineEx(a,b,8*z,C(244,239,213));
+        if(state==city::RepairState::Available)DrawLineEx(a,b,2*z,C(61,84,108));
+        else DrawLineEx(a,b,5*z,RepairColor(state));
+        if(RoadRepairBlocked(i)) {
+            Vector2 q=(a+b)*.5f;DrawCircleV(q,9*z,C(34,80,170));
+            TxtC("ДПС",q.x,q.y-6*z,11*z,WHITE,false);
+        }
+    }
+    // Highlight the actual alternative road graph route in the same map.
+    if(g_roadworks.valid(g_roadworkSelected)) {
+        const int chosen=g_roadworkSelected;
+        const auto& road=edges[chosen];
+        if(RoadRepairBlocked(chosen)||RoadworkEligible(chosen)) {
+            auto detour=city::shortestRoute(RepairGraph(chosen,true),road.a,road.b);
+            for(size_t n=1;n<detour.nodes.size();++n) {
+                Vector2 a=Project(nodes[detour.nodes[n-1]].p), b=Project(nodes[detour.nodes[n]].p);
+                DrawLineEx(a,b,6*z,C(9,53,62));DrawLineEx(a,b,3*z,NavColor());
+            }
+        }
+    }
+    DrawRectangleLinesEx(map,2,C(83,109,128));
+    if(map.y+map.height+18*z<H-m)Txt("Бирюзовый маршрут — объезд · Оранжевый участок — ремонт",map.x,map.y+map.height+4*z,14*z,C(123,213,193),false);
+    float x=map.x+map.width+16*z,y=map.y,width=W-m-18*z-x,bottom=H-m-17*z;
+    DrawRectangleRounded({x,y,width,bottom-y},.08f,6,card);
+    x+=13*z;y+=8*z;width-=26*z;
+    char b[160];snprintf(b,sizeof(b),"Бюджет: %.0f ₽  |  %d/%d участков",g_cityGov.treasury,g_roadworks.closedCount(),city::Roadworks::limit);
+    Txt(Ell(b,width,17*z).c_str(),x,y,17*z,C(121,230,174),false);y+=29*z;
+    bool authorized=g_mayor&&pl.wanted==0;
+    int i=g_roadworkSelected;
+    if(g_roadworks.valid(i)) {
+        const Edge& e=edges[i];const auto& job=g_roadworks.sites[i];
+        snprintf(b,sizeof(b),"Участок №%02d  ·  %.0f м",i+1,e.len);
+        Txt(b,x,y,23*z,light,false);y+=29*z;
+        Txt(Ell(NearestPoi((nodes[e.a].p+nodes[e.b].p)*.5f),width,17*z).c_str(),x,y,17*z,secondary,false);y+=25*z;
+        Txt(RepairName(job.state),x,y,20*z,RepairColor(job.state),false);y+=29*z;
+        snprintf(b,sizeof(b),"Готовность: %.0f%%",job.progress*100.f);Txt(b,x,y,16*z,light,false); y+=23*z;
+        DrawRectangleRounded({x,y,width,8*z},.9f,4,C(51,64,78));if(job.progress>0)DrawRectangleRounded({x,y,width*job.progress,8*z},.9f,4,RepairColor(job.state));y+=18*z;
+        bool open=job.state==city::RepairState::Available;
+        if(open) {
+            bool eligible=RoadworkEligible(i);
+            snprintf(b,sizeof(b),"Стоимость: %.0f ₽",city::Roadworks::price(e.len));Txt(b,x,y,17*z,light,false);y+=26*z;
+            if(eligible) {
+                auto detour=city::shortestRoute(RepairGraph(i,true),e.a,e.b);
+                snprintf(b,sizeof(b),"Объезд: %.0f м через %zu узлов",detour.length,detour.nodes.size());
+                Txt(Ell(b,width,16*z).c_str(),x,y,16*z,secondary,false);
+            } else Txt(Ell("Нельзя перекрыть: нет объезда или важных доступов",width,15*z).c_str(),x,y,15*z,C(255,176,94),false);
+            y+=24*z;
+            if(Btn(x,y,width,37*z,"Начать ремонт",18*z,authorized&&eligible?C(30,145,116):C(72,81,91))) {
+                if(!ApplyRoadwork(i,0))Msg("Ремонт недоступен: проверьте бюджет, объезд и число участков",4.f);
+            }
+            y+=42*z;
+        } else if(job.state!=city::RepairState::Complete) {
+            Txt("ДПС: объезд действует",x,y,18*z,C(115,170,250),false);y+=28*z;
+            int action=job.state==city::RepairState::Active?1:job.state==city::RepairState::Paused?2:3;
+            const char* label=action==1?"Приостановить":action==2?"Возобновить":"Принять работы и открыть";
+            if(Btn(x,y,width,37*z,label,17*z,authorized?C(30,145,116):C(72,81,91)))ApplyRoadwork(i,action);
+            y+=42*z;
+            if(Btn(x,y,width,34*z,"Отменить без возврата средств",16*z,authorized?C(154,75,47):C(72,81,91)))ApplyRoadwork(i,4);
+            y+=39*z;
+        }
+    } else {Txt("Выберите дорогу на карте",x,y,19*z,light,false);y+=30*z;}
+    if(y+24*z<bottom) {
+        Txt(authorized?"При паузе объезд остаётся активным.":"Управление доступно только мэру.",x,y,15*z,secondary,false);y+=24*z;
+        if(y+21*z<bottom)Txt("Служебный проезд сохранён.",x,y,15*z,secondary,false);
+    }
+    if(g_msgT>0&&g_msg[0])TxtC(Ell(g_msg,W-60*z,16*z).c_str(),W*.5f,H-m-12*z,16*z,C(255,196,115),false);
+}
+#include "city_services_ui.inl"
+
+static void DrawMayorPanel() {
+    if(g_servicesPanel){DrawCityServicesPanel();return;}
+    if(g_roadworksPanel){DrawRoadworksPanel();return;}
+    const int W=GetScreenWidth(),H=GetScreenHeight();
+    const float z=Cl(std::min(W/1280.f,H/720.f),.60f,1.25f);
+    const float margin=20.f*z, px=margin, py=margin, pw=W-2*margin, ph=H-2*margin;
+    const Color light=C(227,240,247), secondary=C(143,171,189), card=C(29,48,66,249), gold=C(255,201,101);
+    DrawRectangle(0,0,W,H,C(7,15,27,249));
+    DrawRectangleRounded({px,py,pw,ph},.045f,8,C(16,29,44));
+    Txt("ЛИПЕЦК / АДМИНИСТРАЦИЯ",px+18*z,py+13*z,30*z,light,false);
+    Txt("Мэрия  •  городская экономическая симуляция",px+20*z,py+51*z,15*z,secondary,false);
+    const float roleW=212*z;
+    if(Btn(px+pw-roleW-18*z,py+17*z,roleW,40*z,g_mayor?"Покинуть должность":"Стать мэром",18*z,g_mayor?C(75,92,109):C(33,147,127)))MayorToggleJob();
+    if(Btn(px+pw-184*z-18*z,py+57*z,184*z,21*z,"Дорожные работы",15*z,C(45,101,110))) {g_roadworksPanel=true;g_roadworkSelected=-1;return;}
+    if(Btn(px+pw-184*z-18*z-166*z-8*z,py+57*z,166*z,21*z,"ЖКХ и службы",15*z,C(45,101,110))) {g_servicesPanel=true;g_servicesNotice.clear();return;}
+    float metricY=py+85*z, metricW=(pw-62*z)/3.f, metricH=72*z;
+    auto metric=[&](int i,const char* label,const char* val,Color color){
+        float x=px+18*z+i*(metricW+13*z);
+        DrawRectangleRounded({x,metricY,metricW,metricH},.16f,5,card);
+        Txt(label,x+12*z,metricY+8*z,16*z,secondary,false);
+        Txt(Ell(val,metricW-24*z,28*z).c_str(),x+12*z,metricY+29*z,28*z,color,false);
+    };
+    char b[130];snprintf(b,sizeof(b),"%.0f ₽",g_cityGov.treasury);metric(0,"БЮДЖЕТ ГОРОДА",b,C(122,232,168));
+    snprintf(b,sizeof(b),"%.0f%%",g_cityGov.approval);metric(1,"ОДОБРЕНИЕ ЖИТЕЛЕЙ",b,g_cityGov.approval<50?gold:NavColor());
+    snprintf(b,sizeof(b),"%.0f л  |  %d ₽/л",g_cityGov.fuelTotal(),g_cityGov.unitPrice());metric(2,"ЗАПАС ТОПЛИВА",b,g_cityGov.supply==city::Supply::Shortage?C(255,126,104):light);
+    const bool authorized=g_mayor&&pl.wanted==0;
+    float contentY=metricY+metricH+14*z, contentBottom=py+ph-52*z;
+    float leftW=pw*.52f-22*z, lx=px+18*z, rx=lx+leftW+14*z, rightW=px+pw-18*z-rx;
+    DrawRectangleRounded({lx,contentY,leftW,contentBottom-contentY},.06f,6,card);
+    DrawRectangleRounded({rx,contentY,rightW,contentBottom-contentY},.06f,6,card);
+    Txt("РЕШЕНИЯ МЭРА",lx+15*z,contentY+10*z,20*z,light,false);
+    Txt("АЗС И ГОРОДСКИЕ ПРОЕКТЫ",rx+14*z,contentY+10*z,20*z,light,false);
+    float rowY=contentY+45*z, rowH=(contentBottom-rowY-10*z)/6.f;
+    auto control=[&](const char* name,const char* subtitle,const char* value,int field,Color selected){
+        float btnW=leftW*.43f;
+        Txt(Ell(name,leftW-btnW-30*z,18*z).c_str(),lx+15*z,rowY+3*z,18*z,light,false);
+        if(rowH>36*z)Txt(Ell(subtitle,leftW-btnW-30*z,12*z).c_str(),lx+15*z,rowY+22*z,12*z,secondary,false);
+        if(Btn(lx+leftW-btnW-13*z,rowY+3*z,btnW,rowH-8*z,Ell(value,btnW-8*z,15*z).c_str(),15*z,authorized?selected:C(72,81,91))){
+            if(authorized){
+                switch(field){
+                    case 0:g_cityGov.taxes=(g_cityGov.taxes+1)%3;break;
+                    case 1:g_cityGov.services=(g_cityGov.services+1)%3;break;
+                    case 2:g_cityGov.transit=(g_cityGov.transit+1)%3;break;
+                    case 3:g_cityGov.upkeep=(g_cityGov.upkeep+1)%3;break;
+                    case 4:g_cityGov.priceLevel=(g_cityGov.priceLevel+1)%3;break;
+                    case 5:g_cityGov.setSupply((city::Supply)(((int)g_cityGov.supply+1)%3));break;
+                    default:break;
+                }
+            }else Msg("Для изменения политики вступите в должность мэра",3.f);
+        }
+        rowY+=rowH;
+    };
+    const char* taxes[]={"Сниженные","Обычные","Высокие"};
+    const char* prices[]={"Льготная","Рыночная","Повышенная"};
+    Color controlColor=C(39,93,105);
+    control("Местные налоги","Доход бюджета и рейтинг",taxes[g_cityGov.taxes],0,controlColor);
+    control("Городские службы","Высокий бюджет: дополнительный экипаж",LEVELS[g_cityGov.services],1,controlColor);
+    control("Общественный транспорт","Число маршруток на дорогах",LEVELS[g_cityGov.transit],2,controlColor);
+    control("Благоустройство","Расход бюджета и одобрение",LEVELS[g_cityGov.upkeep],3,controlColor);
+    control("Цена бензина","Стоимость для автомобилистов",prices[g_cityGov.priceLevel],4,controlColor);
+    control("Поставки топлива","Обычные / ограничение / дефицит",SUPPLY_NAMES[(int)g_cityGov.supply],5,g_cityGov.supply==city::Supply::Shortage?C(174,77,52):controlColor);
+    float srY=contentY+46*z, stationH=std::min(55*z,(contentBottom-srY-115*z)/3.f);
+    for(int i=0;i<city::Municipal::stationCount;++i){
+        Txt(Ell(STATION_NAMES[i],rightW-94*z,16*z).c_str(),rx+15*z,srY,16*z,light,false);
+        snprintf(b,sizeof(b),"%.0f л",g_cityGov.fuel[i]);TxtR(b,rx+rightW-15*z,srY,16*z,FuelColor(i),false);
+        float barW=rightW-30*z;
+        DrawRectangleRounded({rx+15*z,srY+22*z,barW,8*z},1.f,4,C(65,84,102));
+        float percent=Cl(g_cityGov.fuel[i]/city::Municipal::stationCapacity,0,1);
+        if(percent>.001f)DrawRectangleRounded({rx+15*z,srY+22*z,barW*percent,8*z},1.f,4,FuelColor(i));
+        srY+=stationH;
+    }
+    snprintf(b,sizeof(b),"Лимит %.0f л/заправка  •  период %d",g_cityGov.fillLimit(),g_cityGov.period);
+    Txt(Ell(b,rightW-30*z,14*z).c_str(),rx+15*z,srY,14*z,g_cityGov.supply==city::Supply::Shortage?gold:secondary,false);
+    srY+=23*z;
+    float actionH=std::min(32*z,(contentBottom-srY-10*z)/3.f), actionW=rightW-28*z;
+    auto actionBtn=[&](const char* label,int action){
+        if(Btn(rx+14*z,srY,actionW,actionH-4*z,Ell(label,actionW-8*z,15*z).c_str(),15*z,authorized?C(48,103,112):C(72,81,91))){
+            if(!authorized)Msg("Сначала вступите в должность мэра",3.f);
+            else if(action==0){
+                if(g_cityGov.restock())Msg("Закуплено топливо для города",3.f);
+                else Msg("Недостаточно средств бюджета",3.f);
+            }else if(action==1){
+                if(g_cityGov.investUpkeep())Msg("Город обновил благоустройство",3.f);
+                else Msg("Недостаточно средств бюджета",3.f);
+            }else if(action==2){
+                if(g_cityGov.treasury<5000)Msg("Недостаточно средств бюджета",3.f);
+                else if(CreateEvent(0,MON,true)){g_cityGov.treasury-=5000;g_cityGov.approval=std::min(100.f,g_cityGov.approval+4.f);Msg("Администрация объявила городской праздник",3.f);}
+            }
+        }
+        srY+=actionH;
+    };
+    actionBtn("Пополнить запасы АЗС · 6500 ₽",0);
+    actionBtn("Благоустройство · 4000 ₽",1);
+    actionBtn("Городской праздник · 5000 ₽",2);
+    if(!authorized)Txt("Доступна роль мэра, когда нет розыска и активной смены.",px+18*z,contentBottom+13*z,15*z,gold,false);
+    else if(g_cityGov.supply==city::Supply::Shortage)Txt("ДЕФИЦИТ  •  поставки ограничены, запас падает, жители недовольны",px+18*z,contentBottom+13*z,15*z,gold,false);
+    else Txt("Политика применяется в реальном времени. L / Esc — вернуться в игру",px+18*z,contentBottom+13*z,15*z,secondary,false);
+    if(Btn(px+pw-160*z-17*z,contentBottom+8*z,160*z,33*z,"Закрыть",16*z,C(45,76,98)))ToggleMayorPanel(false);
+}
+static void DrawSettings() {
+    int W=GetScreenWidth(), H=GetScreenHeight();
+    DrawFit(g_menuBlur,g_menuTex,.75f);
+    float pw=std::min(690.f,W-36.f), px=(W-pw)*.5f, py=20.f;
+    float rh=std::min(50.f,(H-145.f)/7.f), y=py+70.f;
+    DrawRectangleRounded({px,py,pw,H-40.f},.08f,8,C(11,20,36,240));
+    TxtC("НАСТРОЙКИ ИГРЫ",W*.5f,py+18,31,NavColor(),false);
+    auto row=[&](const char* name,const char* value,auto change) {
+        Txt(name,px+22,y+rh*.23f,std::min(21.f,rh*.58f),WHITE,false);
+        if(Btn(px+pw*.5f, y+4, pw*.46f, rh-8, value, std::min(20.f,rh*.51f), C(39,70,89))) change();
+        y+=rh;
+    };
+    row("Графика",QUALITY_NAMES[g_quality],[]{CycleQuality();});
+    char fps[32]; snprintf(fps,sizeof(fps),"%d кадров/с",g_settings.fps);
+    row("Ограничение FPS",fps,[]{g_settings.fps=g_settings.fps==30?60:g_settings.fps==60?120:30;SetTargetFPS(g_settings.fps);SaveSettings();});
+    row("Режим экрана",IsWindowFullscreen()?"Полный экран":"Окно",[]{ToggleFS();});
+    auto dims=city::windowDimensions(g_settings.windowPreset);
+    char res[24];snprintf(res,sizeof(res),"%d x %d",dims.first,dims.second);
+    row("Размер окна",res,[]{
+        g_settings.windowPreset=(g_settings.windowPreset+1)%3;
+        auto d=city::windowDimensions(g_settings.windowPreset);
+        g_windowW=d.first;g_windowH=d.second;
+        if(!IsWindowFullscreen())SetWindowSize(g_windowW,g_windowH);
+        SaveSettings();
+    });
+    row("Счётчик FPS",g_settings.fpsCounter?"Включён":"Выключен",[]{g_settings.fpsCounter=!g_settings.fpsCounter;SaveSettings();});
+    char mouse[24]; snprintf(mouse,sizeof(mouse),"%d%%",g_settings.mouseSensitivity);
+    row("Чувствительность мыши",mouse,[]{g_settings.mouseSensitivity=g_settings.mouseSensitivity>=200?50:g_settings.mouseSensitivity+25;SaveSettings();});
+    TxtC("Для слабого ПК: низкая графика, 30 FPS. Настройки сохраняются.",W*.5f,y+5,16,C(167,193,211),false);
+    if (Btn(W*.5f-100,H-70,200,38,"Назад",20,C(38,99,111))||IsKeyPressed(KEY_ESCAPE)) g_scene=SC_MENU;
+}
 static void DrawControls() {
     int W = GetScreenWidth(), H = GetScreenHeight();
     DrawFit(g_menuBlur, g_menuTex, 0.55f);
     TxtC("УПРАВЛЕНИЕ", W * 0.5f, H * 0.12f, 52, C(255, 200, 30));
-    const char* L[] = {"W A S D  —  ходьба  /  газ, тормоз, руль", "Мышь  —  камера,   Shift  —  бег / ускорение авто,   Пробел  —  прыжок / ручник", "ЛКМ  —  огонь / удар,   колесо мыши или 1-0  —  выбор оружия (12 видов)", "F  —  сесть в машину / выйти,   M  —  карта города,   H  —  подсказки",
+    const char* L[] = {"W A S D  —  ходьба  /  газ, тормоз, руль", "Мышь  —  камера,   Shift  —  бег / ускорение авто,   Пробел  —  прыжок / ручник", "ЛКМ  —  огонь / удар,   колесо мыши или 1-0  —  выбор оружия (12 видов)", "F — сесть/выйти,  M — GPS (ЛКМ метка, ПКМ убрать),  H — подсказки",
                        "P  —  телефон: звонки 101 / 102 / 103 / 112, SMS жителям, интернет, камера, видео, селфи, галерея", "B  —  дать взятку полицейскому рядом;   Контакты  —  «Капитан Петров» (откупиться / заказать преследование)",
                        "G  —  качество графики,   T  —  перемотать час,   E  —  проверка документов (на смене ДПС/ППС)", "Камеры «Безопасный город» и свидетели сообщают о ваших преступлениях в полицию.", "3 звезды — SMS «Жёлтый уровень», 6 звёзд — «Красный уровень»: в небе появляются БПЛА.",
-                       "Скорая, пожарная и МЧС выезжают на происшествия, их можно вызвать с телефона.", "Esc  —  меню,   F11  —  окно / полный экран"};
-    for (int i = 0; i < 11; i++) TxtC(L[i], W * 0.5f, H * 0.24f + i * 38.f, 22, WHITE);
+                       "Скорая, пожарная и МЧС выезжают на происшествия, их можно вызвать с телефона.", "J — доставка, Y — погода, L — мэрия, U — АЗС", "F4/F5/F6 — радио, F9 — громкость радио", "F7/F8 — громкость, Esc — меню, F11 — окно / полный экран"};
+    for (int i = 0; i < (int)(sizeof(L)/sizeof(L[0])); i++) TxtC(Ell(L[i],W-40.f,20).c_str(), W*.5f,H*.20f + i*std::min(38.f,H*.048f),20,WHITE);
     TxtC("Enter / Esc — назад", W * 0.5f, H - 70.f, 22, C(255, 200, 30));
 }
 
@@ -3560,6 +4779,152 @@ static Texture2D MakeBlur(Image src) {
     Texture2D t = LoadTextureFromImage(c); UnloadImage(c); SetTextureFilter(t, TEXTURE_FILTER_BILINEAR);
     return t;
 }
+// All materials below are generated from deterministic noise at startup. No
+// third-party image files or complex geometry need loading or streaming.
+static Texture2D FinishTexture(Image image,bool repeat=true) {
+    Texture2D texture=LoadTextureFromImage(image);
+    UnloadImage(image);
+    if(texture.id) {
+        GenTextureMipmaps(&texture); SetTextureFilter(texture,TEXTURE_FILTER_TRILINEAR);
+        SetTextureWrap(texture,repeat?TEXTURE_WRAP_REPEAT:TEXTURE_WRAP_CLAMP);
+    }
+    return texture;
+}
+static float MaterialNoise(int x,int y,int period,int seed) {
+    // Smooth periodic noise, used at a few octaves to keep grass tiling unobtrusive.
+    int n=256/period; float ux=x/(float)period, uy=y/(float)period;
+    int ix=(int)ux,iy=(int)uy; float fx=ux-ix,fy=uy-iy;
+    fx=fx*fx*(3-2*fx); fy=fy*fy*(3-2*fy);
+    auto H=[&](int a,int b){return hash01(seed+(a%n)*173+(b%n)*317);};
+    return Lp(Lp(H(ix,iy),H(ix+1,iy),fx),Lp(H(ix,iy+1),H(ix+1,iy+1),fx),fy);
+}
+static Image MakeGroundTexture(int kind) {
+    Image im=GenImageColor(256,256,WHITE);
+    for(int y=0;y<256;y++) for(int x=0;x<256;x++) {
+        float grain=hash01(1977+x*181+y*797);
+        float coarse=MaterialNoise(x,y,16,811), broad=MaterialNoise(x,y,64,717);
+        int c1;
+        if(kind==0) {
+            // Asphalt: fine grey road aggregate and gentle patchiness.
+            c1=(int)Cl(151+grain*67+coarse*25+broad*18,0.f,252.f);
+            if(grain<.14f) c1-=30;
+            if(grain>.965f) c1=std::min(c1+36,252);
+            ImageDrawPixel(&im,x,y,C(c1,c1,c1+3));
+        } else if(kind==1) {
+            // Paving: four slabs, mortar seams and softly bevelled edges.
+            int tx=x%128,ty=y%128;
+            float slab=hash01((x/128)*331+(y/128)*739+758);
+            c1=(int)(192+slab*26+grain*22-coarse*26+broad*10);
+            if(tx<3||ty<3) c1=137;
+            else if(tx<6||ty<6) c1-=29;
+            else if(tx>123||ty>123) c1+=9;
+            c1=(int)Cl((float)c1,6.f,255.f);
+            ImageDrawPixel(&im,x,y,C(c1,c1-2,c1-5));
+        } else {
+            // Grass: color-neutral speckling and mottled, layered density.
+            c1=(int)Cl(148+grain*38+coarse*35+broad*32,0.f,255.f);
+            ImageDrawPixel(&im,x,y,C(c1-3,c1,c1-14));
+        }
+    }
+    return im;
+}
+static Image MakeFacade(int kind) {
+    Image im=GenImageColor(256,256,WHITE);
+    // Material grain, subtle aging and large concrete/brick panel seams.
+    for(int y=0;y<256;y++) for(int x=0;x<256;x++) {
+        float q=hash01(4591+x*397+y*733), n=MaterialNoise(x,y,32,5721);
+        float stain=MaterialNoise(x,y,64,9381);
+        float fine=MaterialNoise(x,y,8,1051);
+        int c=(int)(199+q*15+n*27+stain*15);
+        // Vertical damp/weathering streaks, fine pitting, slightly darkened foot of each floor.
+        float run=MaterialNoise(x,(y/5)*5,16,317);
+        if(run<.24f)c-=(int)((.24f-run)*75.f);
+        if(y%128>104)c-=(int)((y%128-104)*.7f);
+        if(q<.02f)c-=22;
+        if(kind==1) {
+            int row=y/8, mortarX=(x+(row%2)*8)%16;
+            if(y%8==0||mortarX==0) c=(int)(132+fine*45);
+            else {
+                float brick=hash01(571+(x+(row%2)*8)/16*391+row*733);
+                c=(int)(138+brick*58+q*19+n*22);
+                if(y%8==1)c+=18;
+                if(y%8==7||mortarX==15)c-=17;
+            }
+        } else if(kind==2) {
+            if(x%128<4||y%128<4) c=145;
+            else c=(int)(215+q*17+n*13);
+        } else {
+            if(x%128<3||y%128<3) c-=38;
+            else if(x%128<6||y%128<6) c+=8;
+        }
+        c=(int)Cl((float)c,5.f,255.f);
+        ImageDrawPixel(&im,x,y,C(c,c,kind==1?std::max(0,c-5):c));
+    }
+    for(int fy=0;fy<2;fy++) for(int fx=0;fx<2;fx++) {
+        int x=fx*128+(kind==2?10:29), y=fy*128+(kind==2?8:24);
+        int w=kind==2?108:70, h=kind==2?103:82;
+        // Deep recess, cream mullions and window sash.
+        ImageDrawRectangle(&im,x-6,y-7,w+12,h+15,C(151,148,141));
+        ImageDrawRectangle(&im,x-4,y-4,w+8,h+8,C(209,201,184));
+        ImageDrawRectangle(&im,x,y,w,h,C(43,54,67));
+        for(int yy=2;yy<h-2;yy++) for(int xx=2;xx<w-2;xx++) {
+            float u=xx/(float)w,v=yy/(float)h;
+            float light=Cl(.55f+.45f*(1.f-v)+.09f*sinf(u*8.f+v*3.f),0.f,1.f);
+            float grime=hash01(x*71+y*53+xx*310+yy*631)*4.f;
+            int r=(int)(23+35*light+grime),g=(int)(29+43*light+grime),b=(int)(35+50*light+grime);
+            // Window material remains blue-rich for the existing night/glass shader.
+            ImageDrawPixel(&im,x+xx,y+yy,C(r,g,b));
+        }
+        // Reflected sky strip and subtle pane divisions.
+        ImageDrawRectangle(&im,x+3,y+3,w-6,9,C(81,100,118));
+        ImageDrawRectangle(&im,x+w/2-2,y+2,4,h-4,C(174,170,155));
+        ImageDrawRectangle(&im,x+2,y+h/3,w-4,3,C(174,170,155));
+        if((fx+fy)%2 && kind!=2) {
+            ImageDrawRectangle(&im,x+3,y+h-25,w/2-7,22,C(162,169,170));
+            for(int i=0;i<4;i++)ImageDrawRectangle(&im,x+4+i*(w/2-8)/4,y+h-24,2,20,C(137,146,153));
+        }
+        ImageDrawRectangle(&im,x-7,y+h+4,w+14,4,C(198,190,173));
+        ImageDrawRectangle(&im,x-7,y+h+8,w+14,3,C(159,157,150));
+    }
+    return im;
+}
+static Image MakeContactTexture() {
+    Image im=GenImageColor(64,64,BLANK);
+    for(int y=0;y<64;y++) for(int x=0;x<64;x++) {
+        float dx=(x-31.5f)/31.5f,dy=(y-31.5f)/31.5f,r=dx*dx+dy*dy;
+        float a=Cl(1-r,0.f,1.f); a=a*a;
+        ImageDrawPixel(&im,x,y,C(0,0,0,(int)(255*a)));
+    }
+    return im;
+}
+static Image MakeCloudTexture() {
+    Image im=GenImageColor(256,128,BLANK);
+    for(int y=0;y<128;y++) for(int x=0;x<256;x++) {
+        float u=(x-127.5f)/127.5f,v=(y-63.5f)/63.5f;
+        float density=0;
+        for(int i=0;i<7;i++) {
+            float cx=-.64f+i*.21f,cy=(hash01(4391+i*33)-.5f)*.41f;
+            float scale=.44f+hash01(2117+i*19)*.18f;
+            float d=powf((u-cx)/scale,2.f)+powf((v-cy)/(scale*.86f),2.f);
+            density=std::max(density,Cl(1.f-d,0.f,1.f));
+        }
+        float detail=MaterialNoise(x,y,16,4491)*.5f+MaterialNoise(x,y,8,5947)*.5f;
+        float a=Cl(density*(1.15f+detail*.5f)-.15f,0.f,1.f);
+        int tone=(int)(209+38*(1-y/128.f)+detail*8);
+        ImageDrawPixel(&im,x,y,C(tone,tone,(int)Cl((float)tone+5,0.f,255.f),(int)(255*a*a)));
+    }
+    return im;
+}
+static void LoadFancyAssets() {
+    if(g_facadeBrick.id)return;
+    g_facadeBrick=FinishTexture(MakeFacade(1));
+    g_facadeOffice=FinishTexture(MakeFacade(2));
+    g_texAsphalt=FinishTexture(MakeGroundTexture(0));
+    g_texPaving=FinishTexture(MakeGroundTexture(1));
+    g_texGrass=FinishTexture(MakeGroundTexture(2));
+    g_texContact=FinishTexture(MakeContactTexture(),false);
+    g_texCloud=FinishTexture(MakeCloudTexture(),false);
+}
 static void LoadAssets() {
     Image im = LoadImage("assets/menu.png");
     if (im.data) { g_menuTex = LoadTextureFromImage(im); SetTextureFilter(g_menuTex, TEXTURE_FILTER_BILINEAR); g_menuBlur = MakeBlur(im); }
@@ -3575,19 +4940,13 @@ static void LoadAssets() {
     for (int v : {0x401, 0x451, 0xAB, 0xBB, 0xB0, 0xB7, 0x2014, 0x2022, 0x2026, 0x2116, 0x20BD, 0x2605, 0x2606, 0x2212}) cp.push_back(v);
     g_font = LoadFontEx("assets/font.ttf", 44, cp.data(), (int)cp.size());
     SetTextureFilter(g_font.texture, TEXTURE_FILTER_BILINEAR);
-    // фасад панельного дома (генерируется в коде)
-    Image f = GenImageColor(128, 128, C(236, 234, 228));
-    ImageDrawRectangle(&f, 0, 62, 128, 4, C(206, 204, 198)); ImageDrawRectangle(&f, 62, 0, 4, 128, C(206, 204, 198));
-    for (int fy = 0; fy < 2; fy++) for (int fx = 0; fx < 2; fx++) {
-        int x = fx * 64 + 14, y = fy * 64 + 12;
-        ImageDrawRectangle(&f, x - 3, y - 3, 42, 46, C(250, 250, 248));
-        ImageDrawRectangle(&f, x, y, 36, 40, C(62, 90, 126));
-        ImageDrawRectangle(&f, x, y, 36, 8, C(112, 142, 178));
-        ImageDrawRectangle(&f, x + 17, y, 2, 40, C(226, 226, 226));
+    g_facade=FinishTexture(MakeFacade(0));
+    if(g_quality>0) {
+        if(InitLighting()) {
+            LoadFancyAssets();
+            if(g_quality==2&&!InitShadows())g_quality=1;
+        } else g_quality=0;
     }
-    g_facade = LoadTextureFromImage(f); UnloadImage(f);
-    GenTextureMipmaps(&g_facade); SetTextureFilter(g_facade, TEXTURE_FILTER_TRILINEAR); SetTextureWrap(g_facade, TEXTURE_WRAP_REPEAT);
-    InitGraphics();
     Image ic = LoadImage("assets/icon.png");
     if (ic.data) { ImageFormat(&ic, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8); SetWindowIcon(ic); }
     UnloadImage(ic);
@@ -3596,21 +4955,338 @@ static void LoadAssets() {
 // ----------------------------------------------------------------------------
 //  main
 // ----------------------------------------------------------------------------
-int main() {
-    SetConfigFlags(FLAG_VSYNC_HINT | FLAG_MSAA_4X_HINT);
-    InitWindow(1280, 720, "GTA Lipetsk");
+// A compact in-car radio display, separate from the vehicle speedometer.
+static void DrawRadioHud() {
+    const float W=(float)GetScreenWidth(), H=(float)GetScreenHeight();
+    const float bw=std::min(400.f,W*.46f), bh=76.f, x=(W-bw)*.5f, y=H-148.f;
+    DrawRectangleRounded({x,y,bw,bh},.18f,8,C(15,24,39,230));
+    const Color accent=C(110,220,172);
+    const char* status="Радио выключено";
+    std::string track;
+    if(g_radio.enabled()) {
+        if(!g_radio.count()) status="Добавьте MP3 в папку radio";
+        else if(!g_radio.ready()) status="Аудиоустройство недоступно";
+        else if(g_radio.failed()) status="Не удалось открыть MP3";
+        else if(g_radio.loaded()) { status=""; track=g_radio.title(); }
+        else status="Загрузка MP3...";
+    }
+    char info[110];
+    if(g_radio.loaded() && g_radio.enabled())
+        snprintf(info,sizeof(info),"РАДИО  %zu / %zu   •   %d%%",g_radio.number(),g_radio.count(),g_radio.volume());
+    else snprintf(info,sizeof(info),"РАДИО   •   %d%%",g_radio.volume());
+    Txt(info,x+12,y+7,15,accent,false);
+    Txt(Ell(track.empty()?status:track,bw-24,18).c_str(),x+12,y+25,18,WHITE,false);
+    DrawRectangleRounded({x+12,y+47,bw-24,3},1.f,4,C(55,69,87));
+    if(g_radio.enabled() && g_radio.loaded() && g_radio.duration()>0)
+        DrawRectangleRounded({x+12,y+47,(bw-24)*Cl(g_radio.position()/g_radio.duration(),0.f,1.f),3},1.f,4,accent);
+    TxtC("F4  ВКЛ   F5  <   F6  >   F9  %",W*.5f,y+54,14,C(185,201,218),false);
+}
+
+// Sound uses game state only. It never advances gameplay or changes physics.
+static void UpdateAudioFrame() {
+    static int oldScene=-1;
+    static bool oldPhone=false, oldMap=false;
+    static int oldCar=-1;
+    static int lastVolume=75;
+    static float toastSeconds=0.f;
+    toastSeconds=std::max(0.f,toastSeconds-GetFrameTime());
+    if(g_settings.audioVolume>0) lastVolume=g_settings.audioVolume;
+    if(IsKeyPressed(KEY_F8)||IsKeyPressed(KEY_F7)) {
+        const int before=g_settings.audioVolume;
+        if(IsKeyPressed(KEY_F8)) g_settings.audioVolume=before==0?lastVolume:0;
+        else g_settings.audioVolume=before>=100?0:(before/25+1)*25;
+        g_audio.setVolume(g_settings.audioVolume);
+        SaveSettings();
+        toastSeconds=2.4f;
+    }
+    city::audio::SoundState state;
+    bool uiOpen=g_scene!=SC_PLAY || g_bigMap || g_phone || g_doc.open || g_mayorPanel;
+    state.active=g_scene==SC_PLAY;
+    state.rain=g_rainMix;
+    state.inCar=pl.car>=0 && pl.car<(int)cars.size() && !cars[pl.car].dead;
+    if(state.inCar) {
+        state.speed=cars[pl.car].speed;state.engineRunning=cars[pl.car].fuel>0.f;
+        state.throttle=!uiOpen && cars[pl.car].fuel>0.f && (IsKeyDown(KEY_W)||IsKeyDown(KEY_UP)||IsKeyDown(KEY_S)||IsKeyDown(KEY_DOWN)) ? 1.f:0.f;
+    }
+    state.movingOnGround=!uiOpen && !state.inCar && pl.y<.03f &&
+        (IsKeyDown(KEY_W)||IsKeyDown(KEY_A)||IsKeyDown(KEY_S)||IsKeyDown(KEY_D));
+    state.running=IsKeyDown(KEY_LEFT_SHIFT);
+    if(state.active) {
+        const Vector2 p=state.inCar?cars[pl.car].p:pl.p;
+        for(size_t i=0;i<cars.size();++i) {
+            const Car& c=cars[i];
+            if((int)i==pl.car||c.dead||fabsf(c.speed)<.5f) continue;
+            const float distance=Dist(p,c.p);
+            state.nearbyTraffic+=Cl(1.f-distance/65.f,0.f,1.f)*.21f;
+        }
+        state.nearbyTraffic=Cl(state.nearbyTraffic,0.f,1.f);
+    }
+    if(oldScene>=0 && (oldScene!=(int)g_scene || oldPhone!=g_phone || oldMap!=g_bigMap || oldCar!=pl.car ||
+       (uiOpen && (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)||IsKeyPressed(KEY_ENTER))))) g_audio.click();
+    oldScene=(int)g_scene; oldPhone=g_phone; oldMap=g_bigMap; oldCar=pl.car;
+    g_audio.update(state);
+    // Function keys never consume driving, camera or phone text controls.
+    // The local radio pauses on foot, in menus, or while using another UI.
+    if(state.active && state.inCar && !uiOpen) {
+        bool changed=false;
+        if(IsKeyPressed(KEY_F4)) { g_radio.toggle(); changed=true; }
+        else if(IsKeyPressed(KEY_F5)) { g_radio.step(-1); changed=true; }
+        else if(IsKeyPressed(KEY_F6)) { g_radio.step(1); changed=true; }
+        else if(IsKeyPressed(KEY_F9)) {
+            g_radio.setVolume(g_radio.volume()>=100?0:(g_radio.volume()/20+1)*20);
+            changed=true;
+        }
+        if(changed) {
+            g_settings.radioVolume=g_radio.volume(); g_settings.radioEnabled=g_radio.enabled();
+            SaveSettings();
+        }
+    }
+    g_radio.update(state.active && state.inCar,!uiOpen,g_settings.audioVolume,GetFrameTime());
+    if(state.active && state.inCar && !uiOpen && !g_help) DrawRadioHud();
+    if(toastSeconds>0.f) {
+        char label[96];
+        if(g_audio.ready()) snprintf(label,sizeof(label),"Звук: %d%%  ·  F7 / F8",g_settings.audioVolume);
+        else snprintf(label,sizeof(label),"Аудиоустройство недоступно");
+        const int W=GetScreenWidth();
+        float bw=std::min(350.f,W-30.f);
+        DrawRectangleRounded({W-bw-15.f,12.f,bw,40.f},.20f,6,C(15,26,38,235));
+        TxtC(label,W-bw*.5f-15.f,23.f,18,WHITE,false);
+    }
+}
+
+static FILE* g_gpuLog=nullptr;
+static void GpuTrace(int level,const char* format,va_list args) {
+    if(!g_gpuLog)return;
+    std::fprintf(g_gpuLog,"[%d] ",level);std::vfprintf(g_gpuLog,format,args);
+    std::fputc('\n',g_gpuLog);std::fflush(g_gpuLog);
+}
+int main(int argc, char** argv) {
+    bool smoke=false,screenshots=false,gpuTest=false,lowSpec=false;
+    for(int i=1;i<argc;i++) {
+        if(strcmp(argv[i],"--smoke-test")==0)smoke=true;
+        else if(strcmp(argv[i],"--screenshots")==0)screenshots=true;
+        else if(strcmp(argv[i],"--gpu-test")==0)gpuTest=true;
+        else if(strcmp(argv[i],"--low-spec")==0)lowSpec=true;
+    }
+    if(gpuTest){smoke=true;lowSpec=true;}
+    screenshots=smoke&&screenshots;
+    if (argc>1 && strcmp(argv[1],"--self-test")==0) {
+        BuildRoads(); BuildFuelStations(); BuildNavGraph();
+        for(const auto& st:g_stations)if(!st.valid)return 8;
+        if (nodes.size()<10 || edges.empty() || g_navGraph.size()!=nodes.size()) return 1;
+        g_roadworks.reset(edges.size());
+        int repair=-1;for(int i=0;i<(int)edges.size();++i)if(RoadworkEligible(i)){repair=i;break;}
+        if(repair<0)return 21;
+        const Edge& e=edges[repair];
+        g_mayor=true;
+        float old=g_cityGov.treasury;
+        if(!ApplyRoadwork(repair,0)||g_cityGov.treasury>=old||!EdgeBlocked(repair))return 22;
+        auto detour=city::shortestRoute(g_navGraph,e.a,e.b);
+        if(detour.nodes.size()<3||!ApplyRoadwork(repair,1))return 23;
+        float progress=g_roadworks.sites[repair].progress;g_roadworks.tick(repair,e.len,900.f);
+        if(g_roadworks.sites[repair].progress!=progress||!ApplyRoadwork(repair,2))return 24;
+        g_roadworks.tick(repair,e.len,900.f);
+        if(!ApplyRoadwork(repair,3)||EdgeBlocked(repair))return 25;
+        auto route=city::shortestRoute(g_navGraph,NearestNode(M2W(250,207)),NearestNode(M2W(470,368)));
+        return route.nodes.empty() || route.length<=0 ? 2 : 0;
+    }
     ChangeDirectory(GetApplicationDirectory());
+    { std::ifstream in("lipetsk-settings.ini"); if(in) g_settings=city::readSettings(in); }
+    if(lowSpec)city::lowSpec(g_settings);
+#ifdef GTA_LEGACY_GL
+    g_settings.quality=0;
+#endif
+    g_quality=g_settings.quality;
+    if(gpuTest) {
+        g_gpuLog=std::fopen("gta-gpu-diagnostics.txt","w");
+        if(!g_gpuLog)return 31;
+        SetTraceLogCallback(GpuTrace);
+        SetTraceLogLevel(LOG_INFO);
+        std::fprintf(g_gpuLog,"GTA Lipetsk GPU diagnostic; no settings or saves changed.\n");
+    }
+    auto dims=city::windowDimensions(g_settings.windowPreset);
+    g_windowW=dims.first;g_windowH=dims.second;
+    unsigned flags=FLAG_WINDOW_RESIZABLE;
+    if (g_quality==2) flags|=FLAG_MSAA_4X_HINT;
+    if (smoke) flags|=FLAG_WINDOW_HIDDEN;
+    SetConfigFlags(flags);
+    InitWindow(smoke&&!lowSpec?1280:g_windowW,smoke&&!lowSpec?720:g_windowH,"GTA Lipetsk");
+    if (!IsWindowReady()) return 3;
+    if(gpuTest) {
+        std::fprintf(g_gpuLog,"Actual preset: quality=%d, viewport=%dx%d, requested fps=%d; rlGetVersion=%d\n",
+                     g_quality,GetScreenWidth(),GetScreenHeight(),g_settings.fps,rlGetVersion());
+        std::fflush(g_gpuLog);
+    }
+    SetWindowMinSize(640, 480);
     SetExitKey(KEY_NULL);
-    SetTargetFPS(144);
-    { int m = GetCurrentMonitor(); SetWindowSize(GetMonitorWidth(m), GetMonitorHeight(m)); ToggleFullscreen(); }  // полный экран
+    SetTargetFPS(smoke&&(!lowSpec||gpuTest)?0:g_settings.fps);
+    if (g_settings.fullscreen && !smoke) { int m = GetCurrentMonitor(); SetWindowSize(GetMonitorWidth(m), GetMonitorHeight(m)); ToggleFullscreen(); }
     rlSetClipPlanes(0.4, 2500.0);
     LoadAssets();
+    if (!smoke) g_audio.init(g_settings.audioVolume);
+    g_radio.init(city::radio::applicationDirectory(GetApplicationDirectory())/"radio",g_audio.ready(),g_settings.radioVolume,g_settings.radioEnabled);
     g_cam.fovy = 65.f; g_cam.projection = CAMERA_PERSPECTIVE; g_cam.up = Vector3{0, 1, 0};
 
     int stage = 0; float shown = 0.f, loadT = 0.f;
     static const char* stageNames[] = {"Читаем карту города", "Прокладываем дороги", "Строим кварталы", "Сажаем деревья", "Выпускаем машины на дороги", "Расселяем жителей", "Почти готово"};
     const int NSTAGES = 7;
 
+    if (smoke) {
+        if (!g_mapTex.id || !g_font.texture.id) { CloseWindow(); return 4; }
+        BuildRoads(); BuildFuelStations(); BuildBuildings(); BuildTrees(); pl.p=SPAWN; BuildCams(); NewGame();
+        g_scene=SC_PLAY; g_wsel=0; g_skipMouse=3; UpdateCamera(0);
+        if(screenshots&&!lowSpec&&InitLighting()) {
+            LoadFancyAssets();g_quality=InitShadows()?2:1;
+        }
+        if(gpuTest) {
+            // Fixed street view, render path identical to game; CPU/GPU render
+            // throughput sample (uncapped, no simulated movement, not an FPS guarantee).
+            constexpr int warmup=12, sample=90;
+            double begin=0;
+            for(int frame=0;frame<warmup+sample;frame++) {
+                if(frame==warmup)begin=GetTime();
+                BeginDrawing();ClearBackground(BLACK);GfxFrame();DrawSky();
+                rlDisableBackfaceCulling();BeginMode3D(g_cam);DrawWorld(false);EndMode3D();rlEnableBackfaceCulling();DrawHUD();
+                if(frame==warmup&&screenshots){rlDrawRenderBatchActive();TakeScreenshot("gta-low-profile.png");}
+                EndDrawing();
+            }
+            double elapsed=GetTime()-begin;
+            if(elapsed>0)std::fprintf(g_gpuLog,"Static street render throughput: %.1f FPS; mean frame %.2f ms (%d sampled frames)\n",sample/elapsed,elapsed*1000/sample,sample);
+            std::fprintf(g_gpuLog,"GPU diagnostic completed successfully.\n");std::fflush(g_gpuLog);
+            CloseWindow();SetTraceLogCallback(nullptr);std::fclose(g_gpuLog);g_gpuLog=nullptr;return 0;
+        }
+        if (!SetWaypoint(NearestDestination(M2W(400,328)))) { CloseWindow(); return 5; }
+        StartCourier(); if(!g_delivery){CloseWindow(); return 6;}
+        // Render real frames through the same game renderer. Only the test can request screenshots.
+        for(int frame=0; frame<8; ++frame) {
+            if (frame==3) { g_weather=2; g_rainMix=.75f; g_weatherMix=.85f; }
+            BeginDrawing(); ClearBackground(BLACK); GfxFrame(); DrawSky();
+            rlDisableBackfaceCulling(); BeginMode3D(g_cam); if(g_shaderOn) BeginShaderMode(g_shader);
+            DrawWorld(false); if(g_shaderOn) EndShaderMode(); EndMode3D(); rlEnableBackfaceCulling(); DrawWeather();
+            DrawHUD(); if(frame==7) DrawBigMap();
+            if(screenshots && (frame==2||frame==6||frame==7)) {
+                rlDrawRenderBatchActive();
+                TakeScreenshot(frame==2?"gta-city.png":frame==6?"gta-rain.png":"gta-gps.png");
+            }
+            EndDrawing();
+        }
+        const int expected=pl.money+g_deliveryReward;
+        pl.p=nodes[g_navTarget].p; UpdateNavigation(0.5f);
+        if (g_delivery || pl.money!=expected || g_deliveries!=1) { CloseWindow(); return 7; }
+        // Repeatable governance and fuel scenarios, only in the CI smoke mode.
+        MayorToggleJob();
+        if(!g_mayor){CloseWindow();return 9;}
+        g_cityGov.setSupply(city::Supply::Shortage);
+        if(g_cityGov.fuelTotal()>54.01f){CloseWindow();return 10;}
+        if(screenshots){
+            BeginDrawing();ClearBackground(BLACK);DrawMayorPanel();rlDrawRenderBatchActive();TakeScreenshot("gta-mayor.png");EndDrawing();
+        }
+        int road=-1;for(int i=0;i<(int)edges.size();++i)if(RoadworkEligible(i)){road=i;break;}
+        if(road<0||!ApplyRoadwork(road,0)){CloseWindow();return 26;}
+        if(!ApplyRoadwork(road,1)||!RoadRepairBlocked(road)||!ApplyRoadwork(road,2)){CloseWindow();return 27;}
+        g_roadworkSelected=road;
+        if(screenshots){
+            g_roadworksPanel=true;
+            BeginDrawing();ClearBackground(BLACK);DrawMayorPanel();rlDrawRenderBatchActive();TakeScreenshot("gta-roadworks.png");EndDrawing();
+            const auto& e=edges[road];pl.p=nodes[e.a].p+e.d*7.f+RightOf(e.d)*(e.hw+2.f);pl.yaw=atan2f(e.d.x,e.d.y);
+            g_camYaw=pl.yaw;g_camPitch=.23f;g_skipMouse=3;UpdateCamera(0);
+            g_weather=0;g_rainMix=0;g_weatherMix=0;
+            BeginDrawing();ClearBackground(BLACK);GfxFrame();DrawSky();rlDisableBackfaceCulling();BeginMode3D(g_cam);
+            if(g_shaderOn)BeginShaderMode(g_shader);
+            DrawWorld(false);
+            if(g_shaderOn)EndShaderMode();
+            EndMode3D();rlEnableBackfaceCulling();DrawHUD();rlDrawRenderBatchActive();TakeScreenshot("gta-roadworks-street.png");EndDrawing();
+            g_roadworksPanel=false;
+        }
+        g_roadworks.tick(road,edges[road].len,900.f);
+        if(!ApplyRoadwork(road,3)||RoadRepairBlocked(road)){CloseWindow();return 28;}
+        // Repeatable municipal-services scenarios in the existing game engine.
+        const auto serviceGov=g_cityGov;
+        const auto serviceState=g_cityServices;
+        const auto serviceCars=cars;
+        const auto servicePeds=peds;
+        const auto serviceBuildings=blds;
+        const auto serviceOfficers=g_off;
+        const auto serviceEdges=g_edgeCnt;
+        const auto serviceEvents=g_evts;
+        if(!g_cityServices.incident(0)||!g_cityServices.incident(2)){CloseWindow();return 31;}
+        g_cityServices.setTeamFunding(1,2);
+        g_cityServices.setTeamFunding(2,2);
+        for(int type=6;type<=8;++type) {
+            if(!Dispatch(type,MON,0,-1)||g_cityServices.teams[type-6].calls!=1){CloseWindow();return 32;}
+        }
+        g_cityServices.pressure=72.f;g_cityServices.openProtest();
+        if(!g_cityServices.protestActive||g_cityServices.outages()!=2){CloseWindow();return 33;}
+        SyncMunicipalRally(true);
+        if(g_municipalRally<0||g_evts.empty()||g_evts.back().type!=1){CloseWindow();return 35;}
+        ActivateEvent(g_evts.back());
+        if(!g_evts.back().active){CloseWindow();return 36;}
+        if(screenshots){
+            g_servicesPanel=true;
+            BeginDrawing();ClearBackground(BLACK);DrawMayorPanel();rlDrawRenderBatchActive();TakeScreenshot("gta-services.png");EndDrawing();
+        }
+        const float approvalBefore=g_cityGov.approval;
+        if(!g_cityServices.choose(city::CivicDecision::EndEvent,g_cityGov)||g_cityServices.protestActive||g_cityGov.approval>=approvalBefore||g_cityServices.civicClaims<=0){CloseWindow();return 34;}
+        ConcludeMunicipalRally();UpdateEvents(3.5f);SyncMunicipalRally(true);
+        if(g_municipalRally>=0||!g_evts.empty()){CloseWindow();return 37;}
+        g_servicesNotice="Акция завершена административно; жалобы и недовольство выросли.";
+        if(screenshots){BeginDrawing();ClearBackground(BLACK);DrawMayorPanel();rlDrawRenderBatchActive();TakeScreenshot("gta-civic-outcome.png");EndDrawing();}
+        g_servicesPanel=false;g_servicesNotice.clear();g_cityGov=serviceGov;g_cityServices=serviceState;cars=serviceCars;peds=servicePeds;blds=serviceBuildings;g_off=serviceOfficers;g_edgeCnt=serviceEdges;g_evts=serviceEvents;g_municipalRally=-1;g_municipalRallyGeneration=0;
+        pl.car=0;Car& testCar=cars[0];testCar.mode=M_PLAYER;testCar.type=2;
+        testCar.p=g_stations[0].p+RightOf(Fwd(g_stations[0].yaw))*12.f;Vector2 toward=Norm(g_stations[0].p-testCar.p);testCar.yaw=atan2f(toward.x,toward.y);testCar.speed=0;
+        testCar.fuel=8.f;testCar.lastRefuel=-1000.f;pl.money=5000;g_camYaw=testCar.yaw;g_camPitch=.50f;g_skipMouse=3;
+        float oldStock=g_cityGov.fuel[0];
+        if(!RefuelPlayer(false)||testCar.fuel!=13.f||g_cityGov.fuel[0]>=oldStock||pl.money>=5000){CloseWindow();return 11;}
+        UpdateCamera(0);
+        g_weather=0;g_rainMix=0;g_weatherMix=0;g_msgT=0;
+        if(screenshots){
+            for(int i=0;i<2;++i){
+                BeginDrawing();ClearBackground(BLACK);GfxFrame();DrawSky();rlDisableBackfaceCulling();BeginMode3D(g_cam);
+                if(g_shaderOn)BeginShaderMode(g_shader);
+                DrawWorld(false);
+                if(g_shaderOn)EndShaderMode();
+                EndMode3D();rlEnableBackfaceCulling();
+                DrawLabels();FuelLabels();DrawHUD();
+                if(i==1){
+                    rlDrawRenderBatchActive();TakeScreenshot("gta-station.png");
+                    DrawRadioHud();rlDrawRenderBatchActive();TakeScreenshot("gta-radio.png");
+                }
+                EndDrawing();
+            }
+            // Real game renderer, an additional street-level capture (no UI or
+            // pre-rendered backdrop). Choose a dense existing block, not a new map.
+            pl.car=-1; testCar.mode=M_PARK; g_clockOff=55.f;
+            float best=-1.f; Vector2 bestP=SPAWN, bestD=Fwd(.6f);
+            for(const Edge& edge:edges) {
+                if(edge.cls>2||edge.len<65.f)continue;
+                for(float u:{.24f,.46f,.68f}) for(int side:{-1,1}) {
+                    Vector2 rd=nodes[edge.a].p+edge.d*(edge.len*u);
+                    Vector2 q=rd+RightOf(edge.d)*((edge.hw+2.25f)*side);
+                    Vector2 look=Norm(edge.d*.85f-RightOf(edge.d)*(.53f*side));
+                    if(PointInAnyBuilding(q,2.f)||PointInAnyBuilding(q-look*4.f,1.f)||StationReserve(q,8.f))continue;
+                    float score=0.f;
+                    for(const Building& b:blds) {
+                        if(b.kind>=98)continue;
+                        Vector2 d=b.c-q; float l=Len(d);
+                        if(l<92.f && Dot(d,look)>l*.48f)score+=(92.f-l)*(.8f+(b.kind==2?.4f:0.f));
+                    }
+                    if(score>best) {best=score;bestP=q;bestD=look;}
+                }
+            }
+            pl.p=bestP;pl.y=0.f;pl.yaw=atan2f(bestD.x,bestD.y);g_camYaw=pl.yaw;
+            g_camPitch=.115f;g_skipMouse=3;UpdateCamera(0);
+            for(int i=0;i<2;++i) {
+                BeginDrawing();ClearBackground(BLACK);GfxFrame();DrawSky();rlDisableBackfaceCulling();BeginMode3D(g_cam);
+                if(g_shaderOn)BeginShaderMode(g_shader);
+                DrawWorld(false);
+                if(g_shaderOn)EndShaderMode();
+                EndMode3D();rlEnableBackfaceCulling();
+                if(i==1){rlDrawRenderBatchActive();TakeScreenshot("gta-cinematic.png");}
+                EndDrawing();
+            }
+        }
+        CloseWindow(); return 0;
+    }
     while (!WindowShouldClose() && !g_quit) {
         float dt = Cl(GetFrameTime(), 0.f, 0.05f);
         if (IsKeyPressed(KEY_F11)) ToggleFS();
@@ -3619,7 +5295,7 @@ int main() {
         switch (g_scene) {
         case SC_LOADING: {
             loadT += dt;
-            if (stage == 1) BuildRoads();
+            if (stage == 1) {BuildRoads(); BuildFuelStations();}
             else if (stage == 2) BuildBuildings();
             else if (stage == 3) BuildTrees();
             else if (stage == 4) { pl.p = SPAWN; BuildCams(); BuildTraffic(); }
@@ -3639,8 +5315,12 @@ int main() {
                 if (a == A_NEW) NewGame();
                 g_inGame = true; g_scene = SC_PLAY; DisableCursor(); g_skipMouse = 3; UpdateCamera(dt);
             } else if (a == A_CTRL) g_scene = SC_CONTROLS;
+            else if (a == A_SETTINGS) g_scene = SC_SETTINGS;
             else if (a == A_QUIT) g_quit = true;
         } break;
+        case SC_SETTINGS:
+            DrawSettings();
+            break;
         case SC_CONTROLS:
             DrawControls();
             if (IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_ENTER) || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) g_scene = SC_MENU;
@@ -3649,13 +5329,26 @@ int main() {
         case SC_WASTED:
         case SC_BUSTED: {
             if (g_scene == SC_PLAY) {
-                if (IsKeyPressed(KEY_P) && !PhoneTyping()) TogglePhone();
-                if (IsKeyPressed(KEY_ESCAPE)) {
+                bool handledMayor=g_mayorPanel;
+                if(g_mayorPanel){
+                    if(IsKeyPressed(KEY_L)||IsKeyPressed(KEY_ESCAPE))ToggleMayorPanel(false);
+                    else UpdateMunicipal(dt,false);
+                } else if(!g_phone&&!g_bigMap&&!g_doc.open&&!g_pick&&IsKeyPressed(KEY_L)){
+                    ToggleMayorPanel(true);handledMayor=true;
+                }
+                bool handledMap = g_bigMap || handledMayor;
+                if (!handledMayor && g_bigMap) {
+                    if (IsKeyPressed(KEY_M) || IsKeyPressed(KEY_ESCAPE)) ToggleMap(false);
+                } else if (!handledMayor && !g_phone && !g_pick && !g_doc.open && IsKeyPressed(KEY_M)) {
+                    ToggleMap(true); handledMap = true;
+                }
+                if (!handledMap && IsKeyPressed(KEY_P) && !PhoneTyping()) TogglePhone();
+                if (!handledMap && IsKeyPressed(KEY_ESCAPE)) {
                     if (g_pick) { g_pick = 0; Msg("Отменено", 1.5f); }
                     else if (g_phone) PhoneBack();
                     else { g_scene = SC_MENU; EnableCursor(); }
                 }
-                if (g_scene == SC_PLAY) {
+                if (g_scene == SC_PLAY && !handledMap && !g_bigMap) {
                     if (g_phone && g_app != PH_CAM) { g_msgT = std::max(0.f, g_msgT - dt); g_notifT = std::max(0.f, g_notifT - dt); UpdatePhoneLogic(dt); }   // мир на паузе, пока открыт телефон
                     else UpdatePlay(dt);
                 }
@@ -3675,15 +5368,20 @@ int main() {
             DrawFx();
             EndMode3D();                  // батч отправляется на GPU здесь
             rlEnableBackfaceCulling();
+            DrawWeather();
             CaptureFrames();              // фото/видео с телефона — до HUD
             if (g_phone && g_app == PH_CAM) { DrawCameraHud(); if (g_msgT > 0 && g_msg[0]) TxtC(g_msg, GetScreenWidth() * 0.5f, GetScreenHeight() * 0.12f, 28, WHITE); }
-            else { DrawLabels(); DrawHUD(); if (g_phone) DrawPhone(); }
+            else { DrawLabels(); FuelLabels(); DrawHUD(); if (g_phone) DrawPhone(); if(g_mayorPanel)DrawMayorPanel(); }
             if (g_scene == SC_WASTED) { DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), C(0, 0, 0, (int)Cl(g_sceneT * 120.f, 0.f, 150.f))); TxtC("ВЫ ПОГИБЛИ", GetScreenWidth() * 0.5f, GetScreenHeight() * 0.42f, 90, C(210, 40, 40)); }
             if (g_scene == SC_BUSTED) { DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), C(0, 0, 0, (int)Cl(g_sceneT * 120.f, 0.f, 150.f))); TxtC("ЗАДЕРЖАН", GetScreenWidth() * 0.5f, GetScreenHeight() * 0.42f, 90, C(90, 130, 255)); }
         } break;
         }
+        UpdateAudioFrame();
         EndDrawing();
     }
+    if (g_rec) StopRec();
+    g_radio.shutdown(); // unload music before closing its shared audio device
+    g_audio.shutdown();
     CloseWindow();
     return 0;
 }
