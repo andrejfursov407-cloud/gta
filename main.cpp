@@ -314,6 +314,16 @@ static void BuildBuildings() {
         nb.col = kind == 2 ? C(186 + Ri(30), 140 + Ri(30), 110 + Ri(20)) : pal[Ri(7)];
         blds.push_back(nb);
     }
+    for(const auto& st:g_stations)if(st.valid){
+        const Vector2 forward=Fwd(st.yaw), right=RightOf(forward);
+        const auto solid=[&](float x,float z,float w,float d,float h){
+            Vector2 q=st.p+right*x+forward*z;
+            AddBuilding(q.x,q.y,w,d,h,st.yaw,C(0,0,0),98);
+        };
+        solid(0,-11.2f,14.f,4.8f,3.3f);
+        for(int x:{-1,1})for(int z:{-1,1})solid(x*8.6f,z*6.6f,.38f,.38f,4.2f);
+        for(int i:{-1,0,1})solid(i*6.f,0.f,.92f,1.28f,2.f);
+    }
 }
 
 static void BuildTrees() {
@@ -605,6 +615,7 @@ static bool Visible(Vector2 p, float r) {
 }
 
 static void DrawBuilding(const Building& b, float dist) {
+    if(b.kind==98)return; // fuel-station collision geometry is drawn separately
     if (b.kind >= 100) {      // барьер оцепления
         rlPushMatrix(); rlTranslatef(b.c.x, 0, b.c.y); rlRotatef(b.yaw * RAD2DEG, 0, 1, 0); g_yaw = b.yaw;
         Part(0, 0.55f, 0, b.w, 1.1f, b.d, C(236, 236, 238)); Part(0, 0.9f, 0, b.w * 1.01f, 0.28f, b.d * 1.2f, C(212, 44, 44)); rlPopMatrix(); return;
@@ -3300,7 +3311,7 @@ static void FuelLabels() {
         Vector3 wp{f.p.x,6.9f,f.p.y},v=wp-g_cam.position;
         if(v.x*forward.x+v.y*forward.y+v.z*forward.z<=0)continue;
         Vector2 screen=GetWorldToScreen(wp,g_cam);
-        char info[110];snprintf(info,sizeof(info),"АЗС %02d  ·  %s",i+1,g_cityGov.fuel[i]>.1f?"ТОПЛИВО":"НЕТ ТОПЛИВА");
+        char info[110];snprintf(info,sizeof(info),"АЗС %02d  ·  %s",i+1,g_cityGov.fuel[i]<.1f?"НЕТ ТОПЛИВА":g_cityGov.fuel[i]<50.f?"МАЛО ТОПЛИВА":"ТОПЛИВО");
         TxtC(info,screen.x,screen.y,Cl(22.f-d*.06f,15.f,22.f),g_cityGov.fuel[i]>.1f?C(82,231,192):C(255,128,98));
     }
 }
@@ -4167,23 +4178,34 @@ static void DrawMayorPanel() {
     Txt("РЕШЕНИЯ МЭРА",lx+15*z,contentY+10*z,20*z,light,false);
     Txt("АЗС И ГОРОДСКИЕ ПРОЕКТЫ",rx+14*z,contentY+10*z,20*z,light,false);
     float rowY=contentY+45*z, rowH=(contentBottom-rowY-10*z)/6.f;
-    auto control=[&](const char* name,const char* subtitle,const char* value,auto action,Color selected=C(39,93,105)){
+    auto control=[&](const char* name,const char* subtitle,const char* value,int field,Color selected){
         float btnW=leftW*.43f;
         Txt(Ell(name,leftW-btnW-30*z,18*z).c_str(),lx+15*z,rowY+3*z,18*z,light,false);
         if(rowH>36*z)Txt(Ell(subtitle,leftW-btnW-30*z,12*z).c_str(),lx+15*z,rowY+22*z,12*z,secondary,false);
         if(Btn(lx+leftW-btnW-13*z,rowY+3*z,btnW,rowH-8*z,Ell(value,btnW-8*z,15*z).c_str(),15*z,authorized?selected:C(72,81,91))){
-            if(authorized)action();else Msg("Для изменения политики вступите в должность мэра",3.f);
+            if(authorized){
+                switch(field){
+                    case 0:g_cityGov.taxes=(g_cityGov.taxes+1)%3;break;
+                    case 1:g_cityGov.services=(g_cityGov.services+1)%3;break;
+                    case 2:g_cityGov.transit=(g_cityGov.transit+1)%3;break;
+                    case 3:g_cityGov.upkeep=(g_cityGov.upkeep+1)%3;break;
+                    case 4:g_cityGov.priceLevel=(g_cityGov.priceLevel+1)%3;break;
+                    case 5:g_cityGov.setSupply((city::Supply)(((int)g_cityGov.supply+1)%3));break;
+                    default:break;
+                }
+            }else Msg("Для изменения политики вступите в должность мэра",3.f);
         }
         rowY+=rowH;
     };
     const char* taxes[]={"Сниженные","Обычные","Высокие"};
     const char* prices[]={"Льготная","Рыночная","Повышенная"};
-    control("Местные налоги","Доход бюджета и рейтинг",taxes[g_cityGov.taxes],[&]{g_cityGov.taxes=(g_cityGov.taxes+1)%3;});
-    control("Городские службы","Высокий бюджет: дополнительный экипаж",LEVELS[g_cityGov.services],[&]{g_cityGov.services=(g_cityGov.services+1)%3;});
-    control("Общественный транспорт","Число маршруток на дорогах",LEVELS[g_cityGov.transit],[&]{g_cityGov.transit=(g_cityGov.transit+1)%3;});
-    control("Благоустройство","Расход бюджета и одобрение",LEVELS[g_cityGov.upkeep],[&]{g_cityGov.upkeep=(g_cityGov.upkeep+1)%3;});
-    control("Цена бензина","Стоимость для автомобилистов",prices[g_cityGov.priceLevel],[&]{g_cityGov.priceLevel=(g_cityGov.priceLevel+1)%3;});
-    control("Поставки топлива","Обычные → ограничение → дефицит",SUPPLY_NAMES[(int)g_cityGov.supply],[&]{g_cityGov.setSupply((city::Supply)(((int)g_cityGov.supply+1)%3));},g_cityGov.supply==city::Supply::Shortage?C(174,77,52):C(39,93,105));
+    Color controlColor=C(39,93,105);
+    control("Местные налоги","Доход бюджета и рейтинг",taxes[g_cityGov.taxes],0,controlColor);
+    control("Городские службы","Высокий бюджет: дополнительный экипаж",LEVELS[g_cityGov.services],1,controlColor);
+    control("Общественный транспорт","Число маршруток на дорогах",LEVELS[g_cityGov.transit],2,controlColor);
+    control("Благоустройство","Расход бюджета и одобрение",LEVELS[g_cityGov.upkeep],3,controlColor);
+    control("Цена бензина","Стоимость для автомобилистов",prices[g_cityGov.priceLevel],4,controlColor);
+    control("Поставки топлива","Обычные / ограничение / дефицит",SUPPLY_NAMES[(int)g_cityGov.supply],5,g_cityGov.supply==city::Supply::Shortage?C(174,77,52):controlColor);
     float srY=contentY+46*z, stationH=std::min(55*z,(contentBottom-srY-115*z)/3.f);
     for(int i=0;i<city::Municipal::stationCount;++i){
         Txt(Ell(STATION_NAMES[i],rightW-94*z,16*z).c_str(),rx+15*z,srY,16*z,light,false);
@@ -4198,17 +4220,25 @@ static void DrawMayorPanel() {
     Txt(Ell(b,rightW-30*z,14*z).c_str(),rx+15*z,srY,14*z,g_cityGov.supply==city::Supply::Shortage?gold:secondary,false);
     srY+=23*z;
     float actionH=std::min(32*z,(contentBottom-srY-10*z)/3.f), actionW=rightW-28*z;
-    auto actionBtn=[&](const char* label,auto act){
+    auto actionBtn=[&](const char* label,int action){
         if(Btn(rx+14*z,srY,actionW,actionH-4*z,Ell(label,actionW-8*z,15*z).c_str(),15*z,authorized?C(48,103,112):C(72,81,91))){
-            if(authorized)act();else Msg("Сначала вступите в должность мэра",3.f);
-        }srY+=actionH;
+            if(!authorized)Msg("Сначала вступите в должность мэра",3.f);
+            else if(action==0){
+                if(g_cityGov.restock())Msg("Закуплено топливо для города",3.f);
+                else Msg("Недостаточно средств бюджета",3.f);
+            }else if(action==1){
+                if(g_cityGov.investUpkeep())Msg("Город обновил благоустройство",3.f);
+                else Msg("Недостаточно средств бюджета",3.f);
+            }else if(action==2){
+                if(g_cityGov.treasury<5000)Msg("Недостаточно средств бюджета",3.f);
+                else if(CreateEvent(0,MON,true)){g_cityGov.treasury-=5000;g_cityGov.approval=std::min(100.f,g_cityGov.approval+4.f);Msg("Администрация объявила городской праздник",3.f);}
+            }
+        }
+        srY+=actionH;
     };
-    actionBtn("Пополнить запасы АЗС · 6500 ₽",[&]{if(g_cityGov.restock())Msg("Закуплено топливо для города",3.f);else Msg("Недостаточно средств бюджета",3.f);});
-    actionBtn("Благоустройство · 4000 ₽",[&]{if(g_cityGov.investUpkeep())Msg("Город обновил благоустройство",3.f);else Msg("Недостаточно средств бюджета",3.f);});
-    actionBtn("Городской праздник · 5000 ₽",[&]{
-        if(g_cityGov.treasury<5000)Msg("Недостаточно средств бюджета",3.f);
-        else if(CreateEvent(0,MON,true)){g_cityGov.treasury-=5000;g_cityGov.approval=std::min(100.f,g_cityGov.approval+4.f);Msg("Администрация объявила городской праздник",3.f);}
-    });
+    actionBtn("Пополнить запасы АЗС · 6500 ₽",0);
+    actionBtn("Благоустройство · 4000 ₽",1);
+    actionBtn("Городской праздник · 5000 ₽",2);
     if(!authorized)Txt("Доступна роль мэра, когда нет розыска и активной смены.",px+18*z,contentBottom+13*z,15*z,gold,false);
     else if(g_cityGov.supply==city::Supply::Shortage)Txt("ДЕФИЦИТ  •  поставки ограничены, запас падает, жители недовольны",px+18*z,contentBottom+13*z,15*z,gold,false);
     else Txt("Политика применяется в реальном времени. L / Esc — вернуться в игру",px+18*z,contentBottom+13*z,15*z,secondary,false);
@@ -4538,8 +4568,8 @@ int main(int argc, char** argv) {
             BeginDrawing();ClearBackground(BLACK);DrawMayorPanel();rlDrawRenderBatchActive();TakeScreenshot("gta-mayor.png");EndDrawing();
         }
         pl.car=0;Car& testCar=cars[0];testCar.mode=M_PLAYER;testCar.type=2;
-        testCar.p=g_stations[0].p-Fwd(g_stations[0].yaw)*11.f;testCar.yaw=g_stations[0].yaw;testCar.speed=0;
-        testCar.fuel=8.f;testCar.lastRefuel=-1000.f;pl.money=5000;g_camYaw=testCar.yaw;g_camPitch=.3f;g_skipMouse=3;
+        testCar.p=g_stations[0].p+RightOf(Fwd(g_stations[0].yaw))*12.f;Vector2 toward=Norm(g_stations[0].p-testCar.p);testCar.yaw=atan2f(toward.x,toward.y);testCar.speed=0;
+        testCar.fuel=8.f;testCar.lastRefuel=-1000.f;pl.money=5000;g_camYaw=testCar.yaw;g_camPitch=.50f;g_skipMouse=3;
         float oldStock=g_cityGov.fuel[0];
         if(!RefuelPlayer(false)||testCar.fuel!=13.f||g_cityGov.fuel[0]>=oldStock||pl.money>=5000){CloseWindow();return 11;}
         UpdateCamera(0);
