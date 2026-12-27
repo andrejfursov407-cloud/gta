@@ -1,28 +1,59 @@
-name: Build Windows EXE
+name: Build and verify GTA Lipetsk
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 jobs:
-  build:
-    runs-on: windows-latest
-
+  linux-test:
+    runs-on: ubuntu-latest
     steps:
-    - name: Скачать код
-      uses: actions/checkout@v4
-
-    - name: Настройка CMake
-      run: cmake -B build -DCMAKE_BUILD_TYPE=Release
-
-    - name: Компиляция EXE
-      run: cmake --build build --config Release
-
-    - name: Упаковать готовый EXE
-      uses: actions/upload-artifact@v4
-      with:
-        name: game-windows-exe
-        path: |
-          build/Release/*.exe
-          build/Release/*.dll
+      - uses: actions/checkout@v4
+      - name: Install build and graphics dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake libasound2-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libglu1-mesa-dev libxcursor-dev libxinerama-dev xvfb xauth
+      - name: Configure and build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 2
+      - name: Route, settings, and capture filename tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Start 3D world and smoke-test delivery, weather and map
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: xvfb-run -a -s '-screen 0 1280x720x24' ./build/GTA_Lipetsk --smoke-test --screenshots
+      - name: Save actual in-game screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: GTA-Lipetsk-Screenshots
+          path: build/gta-*.png
+          if-no-files-found: error
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure CMake
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build Windows EXE
+        run: cmake --build build --config Release --parallel 2
+      - name: Test route, settings and file names
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Stage complete portable game
+        run: cmake --install build --config Release --prefix package
+      - name: Verify packaged resources
+        shell: pwsh
+        run: |
+          $required = @("GTA_Lipetsk.exe", "assets/map.png", "assets/menu.png", "assets/font.ttf", "assets/loading.png")
+          foreach ($item in $required) {
+            if (!(Test-Path "package/$item")) { throw "Missing $item" }
+          }
+      - name: Upload Windows game with resources
+        uses: actions/upload-artifact@v4
+        with:
+          name: GTA-Lipetsk-Windows
+          path: package/
+          if-no-files-found: error

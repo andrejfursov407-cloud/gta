@@ -14,6 +14,10 @@
 #include <algorithm>
 #include <initializer_list>
 #include <cstring>
+#include <fstream>
+#include <filesystem>
+#include <limits>
+#include "city_tools.hpp"
 
 // ----------------------------------------------------------------------------
 //  Математика
@@ -443,6 +447,20 @@ static Vector2 g_cam2{0, 0}, g_camF{0, 1};
 static Texture2D g_menuTex, g_loadTex, g_mapTex, g_menuBlur, g_loadBlur, g_facade;
 static Font g_font;
 
+static city::Settings g_settings;
+static int g_quality = 1;    // low / balanced / high
+static int g_weather = 0;    // clear / overcast / rain (visual only)
+static float g_weatherMix = 0.f, g_rainMix = 0.f;
+static const char* QUALITY_NAMES[] = {"Низкая", "Средняя", "Высокая"};
+static const char* WEATHER_NAMES[] = {"Ясно", "Облачно", "Дождь"};
+static float DetailScale() { return g_quality == 0 ? 0.62f : (g_quality == 1 ? 0.82f : 1.f); }
+static bool SaveSettings() {
+    std::ofstream out("lipetsk-settings.ini", std::ios::trunc);
+    if (!out) return false;
+    city::writeSettings(out, g_settings);
+    out.flush();
+    return bool(out);
+}
 static bool g_shaderOn = false, g_shadowPass = false;   // шейдерное освещение включено / идёт проход теней
 static float g_night = 0.f;                              // 0 — день, 1 — ночь
 static float g_clockOff = 0.f;                           // сдвиг игровых часов (клавиша T)
@@ -515,7 +533,7 @@ static void DrawBuilding(const Building& b, float dist) {
     rlEnd();
     rlSetTexture(0);
     Part(0, h + 0.25f, 0, b.w + 0.5f, 0.5f, b.d + 0.5f, Fogged(C(96, 96, 100), dist));
-    if (b.kind <= 2 && dist < 120.f) {
+    if (b.kind <= 2 && dist < 120.f * DetailScale()) {
         Color dk = C(70, 72, 78), cn = C(176, 174, 168);
         Part(0, h + 0.75f, z + 0.1f, b.w + 0.7f, 0.6f, 0.18f, cn); Part(0, h + 0.75f, -z - 0.1f, b.w + 0.7f, 0.6f, 0.18f, cn);
         Part(x + 0.1f, h + 0.75f, 0, 0.18f, 0.6f, b.d + 0.7f, cn); Part(-x - 0.1f, h + 0.75f, 0, 0.18f, 0.6f, b.d + 0.7f, cn);
@@ -523,7 +541,7 @@ static void DrawBuilding(const Building& b, float dist) {
         for (int k = 0; k < 3; k++) Part(sinf(seed + k * 2.1f) * x * 0.5f, h + 1.1f, cosf(seed * 1.3f + k) * z * 0.6f, 1.4f, 0.9f, 1.2f, Mt(C(150, 152, 158), MT_METAL));
         Part(x * 0.3f, h + 2.6f, z * 0.2f, 0.08f, 3.f, 0.08f, dk);
         if (b.kind <= 1) { Part(0, 1.2f, z + 0.06f, 1.7f, 2.4f, 0.1f, C(60, 50, 44)); Part(0, 2.6f, z + 0.6f, 2.8f, 0.14f, 1.3f, cn); }
-        if (b.kind == 0 && dist < 80.f) {
+        if (b.kind == 0 && dist < 80.f * DetailScale()) {
             int floors = (int)(h / 3.f);
             for (int f = 1; f < floors; f += 2) for (float zz = -z + 3.f; zz < z - 2.f; zz += 6.f) {
                 Part(x + 0.5f, f * 3.f + 0.1f, zz, 1.0f, 0.12f, 2.6f, cn);
@@ -579,7 +597,7 @@ static void Wheel(float x, float z, float r, float wd, bool detail) {
 static void DrawCar(const Car& c, float dist, double t) {
     const CarType& T = CT[c.type];
     Color paint = Mt(Fogged(c.dead ? C(30, 30, 32) : c.col, dist), MT_PAINT);
-    bool det = dist < 85.f;
+    bool det = dist < 85.f * DetailScale();
     rlPushMatrix(); rlTranslatef(c.p.x, 0.1f + c.lift, c.p.y); rlRotatef(c.yaw * RAD2DEG, 0, 1, 0); g_yaw = c.yaw;
     float L = T.L, W = T.W, H = T.H;
     Color glass = Mt(C(26, 38, 52), MT_GLASS), dark = C(28, 28, 32), chrome = Mt(C(186, 188, 194), MT_METAL);
@@ -646,7 +664,7 @@ static void DrawCar(const Car& c, float dist, double t) {
 }
 
 static void DrawTree(const Tree& t, float dist) {
-    bool det = dist < 75.f;
+    bool det = dist < 75.f * DetailScale();
     Color trunk = Fogged(C(92, 66, 44), dist);
     if (t.kind == 0) {
         Color g1 = Mt(Fogged(C(70, 130, 60), dist), MT_FOL), g2 = Mt(Fogged(C(92, 152, 70), dist), MT_FOL), g3 = Mt(Fogged(C(58, 112, 52), dist), MT_FOL);
@@ -690,13 +708,71 @@ static std::string Ell(const std::string& s, float maxW, float fs);
 // ----------------------------------------------------------------------------
 //  Состояние игры
 // ----------------------------------------------------------------------------
-enum Scene { SC_LOADING, SC_MENU, SC_CONTROLS, SC_PLAY, SC_WASTED, SC_BUSTED };
+enum Scene { SC_LOADING, SC_MENU, SC_CONTROLS, SC_SETTINGS, SC_PLAY, SC_WASTED, SC_BUSTED };
 static Scene g_scene = SC_LOADING;
-static bool g_inGame = false, g_quit = false, g_bigMap = false, g_help = true;
+static bool g_inGame = false, g_quit = false, g_bigMap = false, g_help = false;
 static float g_camYaw = 0, g_camPitch = 0.3f, g_idleT = 0, g_sceneT = 0, g_msgT = 0, g_time = 0;
 static char g_msg[160] = "";
 static int g_skipMouse = 0;
 static Camera3D g_cam;
+// GPS and peaceful courier assignments use only the fictional road graph.
+// They never change the city simulation or route around police.
+static city::Graph g_navGraph;
+static city::Route g_navRoute;
+static int g_navTarget = -1, g_navStart = -1;
+static bool g_delivery = false;
+static int g_deliveryReward = 0, g_deliveries = 0;
+static float g_navRefresh = 0.f;
+static void ResetNavigation() {
+    g_navTarget = -1; g_navStart = -1; g_navRoute = {};
+    g_delivery = false; g_deliveryReward = 0; g_deliveries = 0;
+    g_bigMap = false; g_navRefresh = 0.f;
+}
+static void BuildNavGraph() {
+    g_navGraph.assign(nodes.size(), {});
+    for (const Edge& e : edges) {
+        g_navGraph[e.a].push_back({e.b, e.len});
+        g_navGraph[e.b].push_back({e.a, e.len});
+    }
+}
+static void UpdateNavigation(float dt);
+static void ToggleMap(bool open) {
+    g_bigMap = open;
+    if (open) EnableCursor();
+    else { DisableCursor(); g_skipMouse = 3; }
+}
+static bool HasWaypoint() { return g_navTarget >= 0 && g_navTarget < (int)nodes.size(); }
+static Color NavColor() { return C(40, 223, 195); }
+static Vector2 NavPlayer() { return pl.car >= 0 ? cars[pl.car].p : pl.p; }
+static void RecalculateNavigation() {
+    if (!HasWaypoint() || g_navGraph.empty()) { g_navRoute = {}; return; }
+    g_navStart = NearestNode(NavPlayer());
+    g_navRoute = city::shortestRoute(g_navGraph, g_navStart, g_navTarget);
+}
+static void ClearWaypoint() {
+    g_navTarget = -1; g_navStart = -1; g_navRoute = {}; g_navRefresh = 0;
+}
+static bool SetWaypoint(int target) {
+    if (target < 0 || target >= (int)nodes.size() || nodes[target].border) return false;
+    g_navTarget = target; g_navRefresh = 0.f;
+    RecalculateNavigation();
+    if (g_navRoute.nodes.empty()) { ClearWaypoint(); return false; }
+    return true;
+}
+static float NavDistance() {
+    if (!HasWaypoint()) return 0.f;
+    if (g_navRoute.nodes.empty()) return Dist(NavPlayer(), nodes[g_navTarget].p);
+    return Dist(NavPlayer(), nodes[g_navRoute.nodes.front()].p) + g_navRoute.length;
+}
+static int NearestDestination(Vector2 p) {
+    int best = -1; float distance = std::numeric_limits<float>::max();
+    for (int i = 0; i < (int)nodes.size(); ++i) {
+        if (nodes[i].border || nodes[i].adj.empty()) continue;
+        float d = Dist(p, nodes[i].p);
+        if (d < distance) { distance = d; best = i; }
+    }
+    return best;
+}
 
 static void Msg(const char* s, float t = 3.f) { snprintf(g_msg, sizeof(g_msg), "%s", s); g_msgT = t; }
 static void AddHeat(int stars) {
@@ -727,6 +803,7 @@ static void ResetCity();
 static void ResetJobs();
 static void NewGame() {
     pl = Player(); ResetPlayer(); pl.money = 0; ResetFeatures(); ResetCity(); ResetJobs();
+    ResetNavigation(); BuildNavGraph(); g_clockOff = 0;
     BuildTraffic(); BuildPeds(); BuildPickups();
     ComputePlayerDist();
     g_inGame = true; g_msg[0] = 0; g_time = 0;
@@ -1491,7 +1568,7 @@ static const char* JOB_NAMES[5] = {"Безработный", "Фельдшер �
 static const char* JOB_SHORT[5] = {"", "Скорая помощь", "Пожарная охрана", "ДПС", "ППС"};
 static const int JOB_CAR[5] = {0, 6, 7, 3, 9};
 enum { TK_NONE = 0, TK_TREAT, TK_FIRE, TK_ACC, TK_SPEEDER, TK_THIEF, TK_SUSPECT };
-struct JobTask { int kind = TK_NONE; Vector2 pos{0, 0}; int ref = -1, ref2 = -1; float t = 0, limit = 120, prog = 0; int reward = 0; bool active = false; char text[120] = {0}; };
+struct JobTask { int kind = TK_NONE; Vector2 pos{0, 0}; int ref = -1, ref2 = -1; float t = 0, limit = 120, prog = 0; int reward = 0; bool active = false; char text[192] = {0}; };
 struct DocCheck { bool open = false; int kind = 0, idx = -1, flags = 0; char name[64] = {0}, plate[24] = {0}; };
 struct PCheck { int state = 0; float t = 0, cd = 80.f, stopT = 0; int car = -1; bool foot = false; };
 static int g_job = JOB_NONE; static bool g_duty = false;
@@ -1792,7 +1869,8 @@ static void SpawnServiceCar() {
 }
 static void StartShift() { if (!g_job) return; g_duty = true; g_shiftEarn = 0; g_shiftDone = 0; g_taskCd = 6.f; SpawnServiceCar(); }
 static void EndShift() {
-    if (!g_duty) return; EndTask(false, "Смена закончена, вызов отменён"); g_duty = false;
+    if (!g_duty) return;
+    EndTask(false, "Смена закончена, вызов отменён"); g_duty = false;
     char b[140]; snprintf(b, sizeof(b), "Смена закончена. Вызовов: %d, заработано: %d ₽", g_shiftDone, g_shiftEarn); Msg(b, 4.f);
 }
 static void HireJob(int job) {
@@ -2061,8 +2139,10 @@ static void DrivePlayer(Car& c, float dt) {
 
 static void UpdateOnFoot(float dt) {
     Vector2 f = Fwd(g_camYaw), l = Fwd(g_camYaw + PI * 0.5f), mv{0, 0};
-    if (IsKeyDown(KEY_W)) mv = mv + f; if (IsKeyDown(KEY_S)) mv = mv - f;
-    if (IsKeyDown(KEY_A)) mv = mv + l; if (IsKeyDown(KEY_D)) mv = mv - l;
+    if (IsKeyDown(KEY_W)) mv = mv + f;
+    if (IsKeyDown(KEY_S)) mv = mv - f;
+    if (IsKeyDown(KEY_A)) mv = mv + l;
+    if (IsKeyDown(KEY_D)) mv = mv - l;
     float len = Len(mv); bool moving = len > 0.01f;
     float spd = IsKeyDown(KEY_LEFT_SHIFT) ? 8.2f : 4.6f;
     if (moving) {
@@ -2256,6 +2336,7 @@ static void UpdatePickups(float dt) {
 }
 
 static void RespawnPlayer(bool wasted) {
+    g_delivery = false; g_deliveryReward = 0; ClearWaypoint();
     if (pl.car >= 0) { cars[pl.car].mode = M_PARK; }
     int fine = wasted ? 500 : 300; pl.money -= std::min(pl.money, fine);
     ResetPlayer();
@@ -2264,7 +2345,7 @@ static void RespawnPlayer(bool wasted) {
 static void UpdateCamera(float dt) {
     Vector2 md = GetMouseDelta();
     if (g_skipMouse > 0) { g_skipMouse--; md = Vector2{0, 0}; }
-    float sens = 0.0026f;
+    float sens = 0.0026f * (g_settings.mouseSensitivity / 100.f);
     g_camYaw -= md.x * sens; g_camPitch = Cl(g_camPitch + md.y * sens, 0.03f, 1.35f);
     bool inCar = pl.car >= 0;
     if (g_phone && g_app == 5) {      // камера телефона: от первого лица или селфи
@@ -2304,12 +2385,61 @@ static void UpdateCamera(float dt) {
 }
 
 static void UpdateCameraApp(float dt);
+static void StartCourier() {
+    if (g_delivery) {
+        g_delivery = false; g_deliveryReward = 0; ClearWaypoint();
+        Msg("Заказ курьера отменён", 2.5f); return;
+    }
+    if (g_duty) { Msg("Сначала завершите текущую смену", 2.5f); return; }
+    if (pl.wanted > 0) { Msg("Задания курьера доступны без розыска", 3.f); return; }
+    std::vector<std::pair<int, float>> candidates;
+    const int start = NearestNode(NavPlayer());
+    for (int i = 0; i < (int)nodes.size(); ++i) {
+        if (nodes[i].border || Dist(NavPlayer(), nodes[i].p) < 180.f) continue;
+        city::Route path = city::shortestRoute(g_navGraph, start, i);
+        if (!path.nodes.empty() && path.length >= 220.f && path.length <= 750.f)
+            candidates.push_back({i, path.length});
+    }
+    if (candidates.empty()) { Msg("Нет доступных заказов поблизости", 2.5f); return; }
+    auto chosen = candidates[Ri((int)candidates.size())];
+    if (!SetWaypoint(chosen.first)) return;
+    g_delivery = true; g_deliveryReward = city::courierReward(chosen.second);
+    Msg("Доставка принята. Следуйте по бирюзовому маршруту", 4.f);
+}
+static void UpdateNavigation(float dt) {
+    if (!HasWaypoint()) return;
+    if (g_delivery && (g_duty || pl.wanted > 0 || pl.hp <= 0)) {
+        g_delivery = false; g_deliveryReward = 0; ClearWaypoint();
+        Msg("Заказ курьера отменён", 3.f); return;
+    }
+    g_navRefresh -= dt;
+    if (g_navRefresh <= 0.f) {
+        g_navRefresh = 0.5f;
+        if (NearestNode(NavPlayer()) != g_navStart) RecalculateNavigation();
+    }
+    if (Dist(NavPlayer(), nodes[g_navTarget].p) < 13.f) {
+        if (g_delivery) {
+            if (pl.car >= 0 && fabsf(cars[pl.car].speed) > 1.8f) return;
+            pl.money += g_deliveryReward; g_deliveries++;
+            char msg[100]; snprintf(msg, sizeof(msg), "Доставка выполнена! +%d ₽", g_deliveryReward);
+            Msg(msg, 4.f); g_delivery = false; g_deliveryReward = 0;
+        } else Msg("Вы прибыли к отмеченной точке", 3.f);
+        ClearWaypoint();
+    }
+}
 static void UpdatePlay(float dt) {
     g_time += dt;
     pl.hurtFlash = std::max(0.f, pl.hurtFlash - dt);
     g_msgT = std::max(0.f, g_msgT - dt); g_notifT = std::max(0.f, g_notifT - dt);
     if (IsKeyPressed(KEY_H)) g_help = !g_help;
-    if (IsKeyPressed(KEY_M)) g_bigMap = !g_bigMap;
+    if (!g_phone && !g_doc.open && !g_pick && IsKeyPressed(KEY_J)) StartCourier();
+    if (!g_phone && IsKeyPressed(KEY_Y)) {
+        g_weather = (g_weather + 1) % 3;
+        char weatherMessage[80]; snprintf(weatherMessage, sizeof(weatherMessage), "Погода: %s", WEATHER_NAMES[g_weather]);
+        Msg(weatherMessage, 2.f);
+    }
+    g_weatherMix = Lp(g_weatherMix, g_weather ? 1.f : 0.f, Cl(dt * 1.4f, 0.f, 1.f));
+    g_rainMix = Lp(g_rainMix, g_weather == 2 ? 1.f : 0.f, Cl(dt * 1.2f, 0.f, 1.f));
     if (IsKeyPressed(KEY_G)) CycleQuality();
     if (IsKeyPressed(KEY_T)) { g_clockOff += 60.f; Msg("Прошёл час", 1.5f); }
     bool camApp = g_phone && g_app == 5;
@@ -2375,6 +2505,7 @@ static void UpdatePlay(float dt) {
     // регенерация и смерть
     if (pl.hurtFlash <= 0) { pl.regenT += dt; if (pl.regenT > 1.f) { pl.regenT = 0; pl.hp = std::min(100.f, pl.hp + 1.f); } } else pl.regenT = 0;
     if (pl.hp <= 0) { g_scene = SC_WASTED; g_sceneT = 0; g_pick = 0; }
+    UpdateNavigation(dt);
     UpdateCamera(dt);
 }
 
@@ -2427,7 +2558,8 @@ static void DrawWorld(bool shadow) {
     double t = GetTime();
     Vector2 cam = shadow ? Vector2{g_cam.target.x, g_cam.target.z} : g_cam2;
     g_shadowPass = shadow;
-    auto LIM = [&](float v) { return shadow ? std::min(v, 125.f) : v; };
+    auto LIM = [&](float v) { return shadow ? std::min(v, 125.f) : v * DetailScale(); };
+    const float roadRange = 420.f * DetailScale();
     if (!shadow) {
         BoxW(0, -0.05f, 0, 0, 3200, 0.1f, 2800, Mt(C(128, 142, 106), MT_GRASS));
         { Vector2 a = M2W(55, 35), b = M2W(232, 128);
@@ -2435,20 +2567,21 @@ static void DrawWorld(bool shadow) {
         Color fence = Mt(C(170, 170, 172), MT_WALK);
         BoxW(0, 1.5f, -BZ - 6, 0, 2 * BX + 40, 3, 1, fence); BoxW(0, 1.5f, BZ + 6, 0, 2 * BX + 40, 3, 1, fence);
         BoxW(-BX - 6, 1.5f, 0, 0, 1, 3, 2 * BZ + 40, fence); BoxW(BX + 6, 1.5f, 0, 0, 1, 3, 2 * BZ + 40, fence);
-        Color walk = Mt(C(150, 150, 146), MT_WALK), asph = Mt(C(74, 76, 82), MT_ASPH);
+        Color walk = Mt(Mix(C(150, 150, 146), C(102, 110, 117), g_rainMix), MT_WALK),
+              asph = Mt(Mix(C(74, 76, 82), C(42, 51, 61), g_rainMix), MT_ASPH);
         for (const Edge& e : edges) {
             Vector2 m = (nodes[e.a].p + nodes[e.b].p) * 0.5f;
-            if (Dist(m, cam) > 420.f + e.len * 0.5f) continue;
+            if (Dist(m, cam) > roadRange + e.len * 0.5f) continue;
             BoxW(m.x, 0.02f, m.y, atan2f(e.d.x, e.d.y), 2 * (e.hw + 4.f), 0.04f, e.len + 0.2f, walk);
         }
-        for (const Node& n : nodes) if (n.adj.size() >= 3 && Dist(n.p, cam) < 420.f) DrawCylinder(Vector3{n.p.x, 0.f, n.p.y}, n.maxhw + 4.f, n.maxhw + 4.f, 0.04f, 20, walk);
+        for (const Node& n : nodes) if (n.adj.size() >= 3 && Dist(n.p, cam) < roadRange) DrawCylinder(Vector3{n.p.x, 0.f, n.p.y}, n.maxhw + 4.f, n.maxhw + 4.f, 0.04f, 20, walk);
         DrawCylinder(Vector3{MON.x, 0.f, MON.y}, 34.5f, 34.5f, 0.04f, 36, walk);
         for (const Edge& e : edges) {
             Vector2 m = (nodes[e.a].p + nodes[e.b].p) * 0.5f;
-            if (Dist(m, cam) > 420.f + e.len * 0.5f) continue;
+            if (Dist(m, cam) > roadRange + e.len * 0.5f) continue;
             BoxW(m.x, 0.05f, m.y, atan2f(e.d.x, e.d.y), 2 * e.hw, 0.1f, e.len + 0.1f, asph);
         }
-        for (const Node& n : nodes) if (n.adj.size() >= 3 && Dist(n.p, cam) < 420.f) DrawCylinder(Vector3{n.p.x, 0.f, n.p.y}, n.maxhw + 0.3f, n.maxhw + 0.3f, 0.1f, 20, asph);
+        for (const Node& n : nodes) if (n.adj.size() >= 3 && Dist(n.p, cam) < roadRange) DrawCylinder(Vector3{n.p.x, 0.f, n.p.y}, n.maxhw + 0.3f, n.maxhw + 0.3f, 0.1f, 20, asph);
         DrawCylinder(Vector3{MON.x, 0.f, MON.y}, 30.5f, 30.5f, 0.1f, 36, asph);
         DrawCylinder(Vector3{MON.x, 0.f, MON.y}, 11.5f, 11.5f, 0.26f, 28, Mt(C(120, 170, 96), MT_GRASS));
         DrawCylinder(Vector3{W0.x, 0.f, W0.y}, 11.f, 11.f, 0.1f, 20, asph);
@@ -2456,7 +2589,7 @@ static void DrawWorld(bool shadow) {
         // бордюры вдоль дорог (обрываются у перекрёстков)
         for (const Edge& e : edges) {
             Vector2 m = (nodes[e.a].p + nodes[e.b].p) * 0.5f;
-            if (Dist(m, cam) > 260.f + e.len * 0.5f) continue;
+            if (Dist(m, cam) > 260.f * DetailScale() + e.len * 0.5f) continue;
             float a0 = nodes[e.a].adj.size() >= 3 ? nodes[e.a].maxhw + 0.6f : 0.f, a1 = nodes[e.b].adj.size() >= 3 ? nodes[e.b].maxhw + 0.6f : 0.f, len = e.len - a0 - a1;
             if (len < 3.f) continue;
             Vector2 c0 = nodes[e.a].p + e.d * (a0 + len * 0.5f); float yaw = atan2f(e.d.x, e.d.y);
@@ -2477,7 +2610,7 @@ static void DrawWorld(bool shadow) {
           BoxW(lc.x - 35.f, 3.4f, lc.y - 8.f, 0, 0.4f, 1.4f, 7.f, Mt(C(40, 90, 200), MT_PAINT)); }
         // разметка
         for (const Dash& d : dashes) {
-            if (Dist(d.p, cam) > 220.f) continue;
+            if (Dist(d.p, cam) > 220.f * DetailScale()) continue;
             if (d.cls == 1) {
                 BoxW(d.p.x, 0.105f, d.p.y, d.yaw, 0.18f, 0.012f, d.len - 24.f, C(230, 200, 60));
                 Vector2 r = RightOf(Fwd(d.yaw)) * 0.3f;
@@ -2570,6 +2703,13 @@ static void DrawWorld(bool shadow) {
         if (q.kind == WK_ROCKET || q.kind == WK_MANPADS) BoxW(q.p.x, q.p.y, q.p.z, atan2f(q.v.x, q.v.z), 0.22f, 0.22f, 1.1f, C(225, 225, 205));
         else BoxW(q.p.x, q.p.y, q.p.z, (float)t * 5.f, 0.25f, 0.25f, 0.25f, q.kind == WK_GRENADE ? C(60, 100, 50) : C(240, 140, 30));
     }
+    if (!shadow && HasWaypoint()) {
+        const Vector2 p = nodes[g_navTarget].p;
+        if (Dist(p, cam) < 180.f) {
+            DrawCylinder(Vector3{p.x, 0.1f, p.y}, 2.4f, 2.4f, 0.12f, 18, Mt(NavColor(), MT_EMIS));
+            BoxW(p.x, 3.2f, p.y, (float)t * .45f, .35f, 6.f, .35f, Mt(NavColor(), MT_EMIS));
+        }
+    }
     g_shadowPass = false;
 }
 
@@ -2661,7 +2801,6 @@ static RenderTexture2D g_shadowRT;
 static const int SHADOW_RES = 2048;
 static const float SHADOW_SPAN = 170.f;
 static int L_sunDir = -1, L_sunCol = -1, L_ambSky = -1, L_ambGnd = -1, L_view = -1, L_fogCol = -1, L_fogDen = -1, L_night = -1, L_shadowOn = -1, L_lightVP = -1, L_shadowMap = -1, L_texel = -1;
-static int g_quality = 2;                 // 0 — классика, 1 — освещение, 2 — освещение + тени
 static float A_sun[3] = {0.3f, 0.9f, 0.3f}, A_sunCol[3], A_ambSky[3], A_ambGnd[3], A_fog[3], A_fogDen = 0.0022f;
 static Vector3 A_sunRaw{0.3f, 0.9f, 0.3f};
 static Color A_skyTop{86, 140, 214, 255}, A_skyHor{206, 219, 236, 255};
@@ -2692,7 +2831,12 @@ static void UpdateAtmosphere() {
     Vector3 hor = V3Lerp(V3Lerp(horN, horK, Sm(-0.25f, -0.02f, S.y)), horD, Sm(0.02f, 0.5f, S.y));
     A_skyTop = C((int)top.x, (int)top.y, (int)top.z); A_skyHor = C((int)hor.x, (int)hor.y, (int)hor.z);
     A_fog[0] = hor.x / 255.f; A_fog[1] = hor.y / 255.f; A_fog[2] = hor.z / 255.f;
-    A_fogDen = Lp(0.0020f, 0.0030f, g_night);
+    Color overcast = Mix(C(113, 130, 149), C(32, 41, 58), g_night);
+    A_skyTop = Mix(A_skyTop, overcast, g_weatherMix * .8f);
+    A_skyHor = Mix(A_skyHor, Mix(overcast, C(177, 187, 200), .45f), g_weatherMix * .85f);
+    A_fog[0] = A_skyHor.r / 255.f; A_fog[1] = A_skyHor.g / 255.f; A_fog[2] = A_skyHor.b / 255.f;
+    for (int i = 0; i < 3; ++i) A_sunCol[i] *= 1.f - g_weatherMix * .55f;
+    A_fogDen = Lp(0.0020f, 0.0030f, g_night) + .0021f * g_rainMix;
 }
 static bool InitGraphics() {
     g_shader = LoadShaderFromMemory(GFX_VS, GFX_FS);
@@ -2714,7 +2858,7 @@ static bool InitGraphics() {
         rlDisableFramebuffer();
     }
     float tx = 1.f / (float)SHADOW_RES; SetShaderValue(g_shader, L_texel, &tx, SHADER_UNIFORM_FLOAT);
-    if (!g_shadowOk) g_quality = 1;
+    if (!g_shadowOk && g_quality > 1) g_quality = 1;
     return true;
 }
 static Matrix MatMul(Matrix l, Matrix r) {      // как MatrixMultiply в raymath: применить l, затем r
@@ -2783,7 +2927,7 @@ static void DrawSky() {
     }
     Vector2 ss;
     if (A_sunRaw.y > -0.08f && ProjDir(A_sunRaw, ss)) {      // солнце
-        float k = Cl(1.f - g_night, 0.f, 1.f);
+        float k = Cl(1.f - g_night, 0.f, 1.f) * (1.f - .92f * g_weatherMix);
         DrawCircle((int)ss.x, (int)ss.y, 90.f, C(255, 220, 160, (int)(26.f * k))); DrawCircle((int)ss.x, (int)ss.y, 45.f, C(255, 230, 180, (int)(60.f * k))); DrawCircle((int)ss.x, (int)ss.y, 17.f, C(255, 250, 230, (int)(255.f * k)));
     }
     Vector3 md{-A_sunRaw.x, -A_sunRaw.y, -A_sunRaw.z};
@@ -2801,10 +2945,24 @@ static void DrawFx() {      // полупрозрачные эффекты (бе
         else DrawSphere(f.p, 0.2f + 0.3f * k, C(200, 200, 200, (int)(180.f * (1.f - k))));
     }
 }
+static void DrawWeather() {
+    if (g_rainMix <= .01f) return;
+    const int w = GetScreenWidth(), h = GetScreenHeight();
+    DrawRectangle(0, 0, w, h, C(54, 72, 96, (int)(g_rainMix*23.f)));
+    int drops = g_quality == 0 ? 55 : g_quality == 1 ? 110 : 175;
+    for (int i=0; i<drops; ++i) {
+        float speed = 440.f + hash01(i*5+10)*460.f;
+        float x = fmodf(hash01(i*5+3)*w + g_time*(speed*.12f), (float)w);
+        float y = fmodf(hash01(i*5+4)*h + g_time*speed, (float)h);
+        DrawLineEx({x,y}, {x+3.5f,y+14.f+hash01(i*5+6)*14.f}, 1.f,
+                   C(194,217,243,(int)(g_rainMix*(42.f+hash01(i*5+7)*48.f))));
+    }
+}
 static void CycleQuality() {
     int maxQ = !g_shaderLoaded ? 0 : (g_shadowOk ? 2 : 1);
     g_quality = (g_quality + 1) % (maxQ + 1);
     static const char* nm[3] = {"Графика: классика", "Графика: освещение", "Графика: освещение и тени"};
+    g_settings.quality = g_quality; SaveSettings();
     Msg(nm[g_quality], 2.f);
 }
 
@@ -2838,10 +2996,22 @@ static void DrawMiniMap(int x, int y, int sz) {
                        Rectangle{cx, cy, g_mapTex.width * S, g_mapTex.height * S}, Vector2{pm.x * S, pm.y * S}, rot, WHITE);
     }
     float th = rot * DEG2RAD, cs = cosf(th), sn = sinf(th), cx = x + sz * 0.5f, cy = y + sz * 0.5f;
-    auto Mark = [&](Vector2 w, Color c, float r) {
+    auto Project = [&](Vector2 w) {
         Vector2 m = W2M(w); float dx = (m.x - pm.x) * S, dy = (m.y - pm.y) * S;
-        DrawCircle((int)(cx + dx * cs - dy * sn), (int)(cy + dx * sn + dy * cs), r, c);
+        return Vector2{cx + dx * cs - dy * sn, cy + dx * sn + dy * cs};
     };
+    auto Mark = [&](Vector2 w, Color c, float r) {
+        Vector2 p = Project(w); DrawCircleV(p, r, c);
+    };
+    if (HasWaypoint()) {
+        Vector2 last = Project(NavPlayer());
+        for (int node : g_navRoute.nodes) {
+            Vector2 point = Project(nodes[node].p);
+            DrawLineEx(last, point, 6.f, C(20,35,48)); DrawLineEx(last, point, 3.f, NavColor());
+            last = point;
+        }
+        Mark(nodes[g_navTarget].p, NavColor(), 7.f);
+    }
     for (const Pickup& k : picks) Mark(k.p, C(60, 200, 90), 3.f);
     for (const Evt& e : g_evts) Mark(e.c, C(255, 220, 60), 7.f);
     if (g_duty && g_task.active) Mark(g_task.pos, C(255, 230, 60), 7.f);
@@ -2851,24 +3021,50 @@ static void DrawMiniMap(int x, int y, int sz) {
     DrawTriangle(Vector2{cx, cy - 9}, Vector2{cx - 6, cy + 7}, Vector2{cx + 6, cy + 7}, C(255, 255, 255));
     DrawTriangle(Vector2{cx, cy - 9}, Vector2{cx + 6, cy + 7}, Vector2{cx - 6, cy + 7}, C(255, 255, 255));
     DrawRectangleLinesEx(Rectangle{(float)x - 4, (float)y - 4, (float)sz + 8, (float)sz + 8}, 3, C(240, 240, 240));
-    Txt("С", cx - 5, (float)y + 2, 18, C(255, 80, 80));
+    Vector2 north{sn, -cs};
+    DrawCircleV({cx + north.x*(sz*.44f), cy + north.y*(sz*.44f)}, 12.f, C(20,30,40,220));
+    TxtC("С", cx + north.x*(sz*.44f), cy + north.y*(sz*.44f)-9.f, 16, WHITE, false);
 }
 
 static void DrawBigMap() {
-    int W = GetScreenWidth(), H = GetScreenHeight();
-    DrawRectangle(0, 0, W, H, C(0, 0, 0, 200));
-    if (!g_mapTex.id) return;
-    float s = std::min((float)(W - 80) / g_mapTex.width, (float)(H - 120) / g_mapTex.height);
-    float w = g_mapTex.width * s, h = g_mapTex.height * s, x0 = (W - w) * 0.5f, y0 = (H - h) * 0.5f + 10;
-    DrawTexturePro(g_mapTex, Rectangle{0, 0, (float)g_mapTex.width, (float)g_mapTex.height}, Rectangle{x0, y0, w, h}, Vector2{0, 0}, 0, WHITE);
-    DrawRectangleLinesEx(Rectangle{x0, y0, w, h}, 3, WHITE);
-    Vector2 pp = pl.car >= 0 ? cars[pl.car].p : pl.p; Vector2 m = W2M(pp);
-    Vector2 f = Fwd(pl.car >= 0 ? cars[pl.car].yaw : pl.yaw);
-    float px = x0 + m.x * s, py = y0 + m.y * s;
-    DrawCircle((int)px, (int)py, 8, C(255, 60, 60)); DrawCircle((int)px, (int)py, 4, WHITE);
-    DrawLineEx(Vector2{px, py}, Vector2{px + f.x * 26, py + f.y * 26}, 4, C(255, 60, 60));
-    for (const Car& c : cars) if (IsPol(c.type) && pl.wanted > 0) { Vector2 q = W2M(c.p); DrawCircle((int)(x0 + q.x * s), (int)(y0 + q.y * s), 5, ((int)(g_time * 4) & 1) ? C(255, 50, 50) : C(60, 90, 255)); }
-    TxtC("КАРТА ГОРОДА  —  M, чтобы закрыть", W * 0.5f, y0 - 44, 28, WHITE);
+    const int W = GetScreenWidth(), H = GetScreenHeight();
+    DrawRectangle(0, 0, W, H, C(8, 13, 23, 249));
+    auto layout = city::fitMap((float)W,(float)H,MAPW,MAPH);
+    Rectangle map{layout.x,layout.y,layout.w,layout.h};
+    auto Project = [&](Vector2 p) { Vector2 m=W2M(p); return Vector2{map.x+m.x/MAPW*map.width,map.y+m.y/MAPH*map.height}; };
+    if (g_mapTex.id) DrawTexturePro(g_mapTex, {0,0,(float)g_mapTex.width,(float)g_mapTex.height}, map, {0,0},0,WHITE);
+    else {
+        DrawRectangleRec(map,C(31,43,56));
+        for (const Edge& e:edges) DrawLineEx(Project(nodes[e.a].p),Project(nodes[e.b].p),2.f,C(105,128,143));
+    }
+    DrawRectangleLinesEx(map, 2, C(85,109,128));
+    Vector2 mouse=GetMousePosition();
+    if (city::mapContains(layout,mouse.x,mouse.y) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !g_delivery) {
+        Vector2 p=M2W((mouse.x-map.x)/map.width*MAPW,(mouse.y-map.y)/map.height*MAPH);
+        SetWaypoint(NearestDestination(p));
+    }
+    if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && !g_delivery) ClearWaypoint();
+    BeginScissorMode((int)map.x, (int)map.y, (int)map.width, (int)map.height);
+    if (HasWaypoint()) {
+        Vector2 last=Project(NavPlayer());
+        for (int n:g_navRoute.nodes) {
+            Vector2 point=Project(nodes[n].p);
+            DrawLineEx(last,point,8,C(15,35,48,230)); DrawLineEx(last,point,4,NavColor());
+            last=point;
+        }
+        Vector2 mark=Project(nodes[g_navTarget].p);
+        DrawCircleV(mark,11,C(13,45,52)); DrawCircleV(mark,7,NavColor()); DrawCircleLines((int)mark.x,(int)mark.y,11,WHITE);
+    }
+    Vector2 pp=Project(NavPlayer()), f=Fwd(pl.car>=0?cars[pl.car].yaw:pl.yaw);
+    DrawCircleV(pp,9,C(20,30,50)); DrawCircleV(pp,5,WHITE); DrawLineEx(pp,pp+f*20,3,C(255,170,55));
+    EndScissorMode();
+    Txt("ЛИПЕЦК / НАВИГАТОР", map.x, map.y-45, 28, WHITE, false);
+    TxtR("ПАУЗА", map.x+map.width, map.y-40, 18, NavColor(), false);
+    char info[110];
+    if (HasWaypoint()) snprintf(info,sizeof(info),"%s • маршрут %.0f м%s",g_delivery?"ДОСТАВКА":"МЕТКА",NavDistance(),g_delivery?"  •  J — отменить после закрытия":"");
+    else snprintf(info,sizeof(info),"Нажмите на карту, чтобы выбрать ближайшую дорогу");
+    TxtC(Ell(info,(float)W-30,20).c_str(), W*.5f, map.y+map.height+12,20,NavColor(),false);
+    TxtC(g_delivery?"M / Esc — вернуться к доставке":"ЛКМ — поставить метку   ·   ПКМ — убрать   ·   M / Esc — закрыть", W*.5f, map.y+map.height+38,18,WHITE,false);
 }
 
 static void DrawHUD() {
@@ -2877,6 +3073,18 @@ static void DrawHUD() {
     // миникарта
     int ms = (int)Cl(H * 0.26f, 170.f, 300.f);
     DrawMiniMap(24, H - ms - 70, ms);
+    char localClock[16]; ClockStr(localClock, sizeof(localClock));
+    char weather[100]; snprintf(weather,sizeof(weather),"%s  •  %s",localClock, WEATHER_NAMES[g_weather]);
+    DrawRectangleRounded({20.f,(float)(H-ms-106),(float)ms+8,28.f},.2f,4,C(18,27,42,235));
+    Txt(weather,28,(float)(H-ms-103),17,WHITE,false);
+    if (HasWaypoint()) {
+        char nav[128];
+        if (g_delivery) snprintf(nav,sizeof(nav),"Курьер • %.0f м • %d ₽",NavDistance(),g_deliveryReward);
+        else snprintf(nav,sizeof(nav),"GPS • %.0f м",NavDistance());
+        float panelW=std::min(350.f,(float)W*.43f);
+        DrawRectangleRounded({20.f,(float)(H-ms-146),panelW,32.f},.2f,4,C(12,40,48,240));
+        Txt(Ell(nav,panelW-16,18).c_str(),28,(float)(H-ms-142),18,NavColor(),false);
+    }
     // здоровье
     float bw = (float)ms + 8;
     DrawRectangle(20, H - 56, (int)bw, 26, C(20, 20, 24, 220));
@@ -2917,8 +3125,14 @@ static void DrawHUD() {
     if (pl.car >= 0) {
         const Car& c = cars[pl.car];
         snprintf(b, sizeof(b), "%d км/ч", (int)(fabsf(c.speed) * 3.6f));
-        TxtR(b, W - 28, H - 96, 54, WHITE);
-        TxtR(CT[c.type].name, W - 28, H - 150, 26, C(220, 220, 230));
+        float panelW = 230.f, panelH = 116.f, px = W-panelW-18.f, py=H-panelH-18.f;
+        DrawRectangleRounded({px,py,panelW,panelH},.16f,7,C(15,24,39,235));
+        TxtR(CT[c.type].name,px+panelW-13,py+8,18,C(186,201,220),false);
+        TxtR(b,px+panelW-13,py+30,39,WHITE,false);
+        DrawRectangleRounded({px+14,py+86,panelW-28,8},1.f,4,C(55,69,87));
+        if (fabsf(c.speed) > .05f) DrawRectangleRounded({px+14,py+86,(panelW-28)*Cl(fabsf(c.speed)*3.6f/160.f,0.f,1.f),8},1.f,4,NavColor());
+        snprintf(b,sizeof(b),"Состояние: %d%%",(int)Cl(c.hp,0.f,100.f));
+        Txt(b,px+14,py+97,13,C(184,200,220),false);
     }
     // подсказки
     if (pl.car < 0) {
@@ -2927,9 +3141,14 @@ static void DrawHUD() {
     } else TxtC("F — выйти из машины", W * 0.5f, H - 60, 22, C(230, 230, 230, 190));
     if (g_msgT > 0 && g_msg[0]) TxtC(g_msg, W * 0.5f, H * 0.14f, 34, C(255, 255, 255, (int)Cl(g_msgT * 255.f, 0.f, 255.f)));
     if (pl.bustT > 0.1f) { DrawRectangle(W / 2 - 150, (int)(H * 0.7f), 300, 14, C(20, 20, 24, 220)); DrawRectangle(W / 2 - 148, (int)(H * 0.7f) + 2, (int)(296 * Cl(pl.bustT / 3.f, 0, 1)), 10, C(80, 120, 255)); TxtC("ВАС ЗАДЕРЖИВАЮТ!", W * 0.5f, H * 0.7f - 34, 26, C(120, 160, 255)); }
+    if (g_settings.fpsCounter) {
+        char perf[60]; snprintf(perf,sizeof(perf),"FPS %d  /  %s", GetFPS(),QUALITY_NAMES[g_quality]);
+        Txt(perf,24,18,18,NavColor());
+    }
+    if (!g_help && !g_duty && !g_delivery && !g_phone) Txt("J — доставка  ·  M — GPS  ·  H — помощь",24,H*0.055f+20,17,C(238,242,250,195));
     if (g_help) {
-        const char* L[] = {"WASD — ходьба / руль", "Мышь — камера", "Shift — бег / ускорение", "Пробел — прыжок / ручник", "ЛКМ — огонь / удар", "Колесо мыши, 1-0 — оружие", "F — сесть / выйти", "P — телефон (звонки, SMS, камера)", "B — взятка полицейскому рядом", "M — карта,  H — подсказки", "Esc — меню,  F11 — экран"};
-        for (int i = 0; i < 11; i++) Txt(L[i], 24, 20.f + i * 26.f, 20, C(255, 255, 255, 210));
+        const char* L[] = {"WASD — ходьба / руль", "Мышь — камера", "Shift — бег / ускорение", "Пробел — прыжок / ручник", "ЛКМ — огонь / удар", "Колесо мыши, 1-0 — оружие", "F — сесть / выйти", "P — телефон (звонки, SMS, камера)", "B — взятка полицейскому рядом", "M — GPS, J — доставка", "Y — погода, G — графика", "Esc — меню, F11 — экран"};
+        for (int i = 0; i < (int)(sizeof(L)/sizeof(L[0])); i++) Txt(L[i], 24, 20.f + i * 26.f, 20, C(255, 255, 255, 210));
     }
     DrawJobHud();
     // названия мест
@@ -3087,13 +3306,20 @@ static void UpdatePhoneLogic(float dt) {
 }
 
 // ---- камера телефона -----------------------------------------------------------------
+static bool CaptureExists(const char* path) {
+    std::error_code ec;
+    bool exists=std::filesystem::exists(path,ec);
+    return exists || bool(ec);
+}
 static void StopRec() {
     if (!g_rec) return;
     g_rec = false;
     if (g_recVid.frames.empty()) return;
-    Video v; v.frames = g_recVid.frames; g_recVid.frames.clear();
-    v.tex = LoadTextureFromImage(v.frames[0]);
-    char fn[64]; snprintf(fn, sizeof(fn), "GTA_Lipetsk_video_%03d.avi", ++g_videoN); v.file = fn;
+    Video v; v.frames = std::move(g_recVid.frames); g_recVid.frames.clear();
+    v.file = city::nextCaptureName(g_videoN,"video","avi",CaptureExists);
+    if(v.file.empty()) { for(Image& im:v.frames) UnloadImage(im); Msg("Не удалось выбрать имя видео",3.f); return; }
+    const char* fn=v.file.c_str();
+    bool saved=false;
     // несжатый AVI (RGB24), открывается в VLC
     {
         const int w = v.frames[0].width, h = v.frames[0].height, n = (int)v.frames.size(); const unsigned fsz = (unsigned)(w * 3 * h);
@@ -3121,28 +3347,37 @@ static void StopRec() {
         fcc("idx1"); u32((unsigned)n * 16);
         for (int f = 0; f < n; f++) { fcc("00db"); u32(0x10); u32(offs[f]); u32(fsz); }
         patch(riffSz, (unsigned)(o.size() - 8));
-        FILE* fp = fopen(fn, "wb"); if (fp) { fwrite(o.data(), 1, o.size(), fp); fclose(fp); }
+        FILE* fp = fopen(fn, "wb");
+        if (fp) { bool wrote=fwrite(o.data(),1,o.size(),fp)==o.size(); saved=fclose(fp)==0 && wrote; }
     }
-    g_videos.push_back(v);
+    if(!saved) {
+        for(Image& im:v.frames) UnloadImage(im);
+        Msg("Не удалось сохранить видео. Проверьте свободное место",3.5f); return;
+    }
+    v.tex=LoadTextureFromImage(v.frames[0]);
+    g_videos.push_back(std::move(v));
     while (g_videos.size() > 3) { for (Image& im : g_videos[0].frames) UnloadImage(im); UnloadTexture(g_videos[0].tex); g_videos.erase(g_videos.begin()); }
-    char b[120]; snprintf(b, sizeof(b), "Видео сохранено: %s (и в галерее)", fn); Msg(b, 3.5f);
+    char b[120]; snprintf(b, sizeof(b), "Видео сохранено: %s (и в галерее)", g_videos.back().file.c_str()); Msg(b, 3.5f);
 }
 static void CaptureFrames() {     // вызывается после EndMode3D — до HUD, чтобы кадр был чистым
     if (g_wantPhoto) {
         g_wantPhoto = false;
         Image img = LoadImageFromScreen();
-        char fn[64]; snprintf(fn, sizeof(fn), "GTA_Lipetsk_photo_%03d.png", ++g_photoN);
-        ExportImage(img, fn);
-        ImageResize(&img, 320, 180);
-        Photo ph; ph.tex = LoadTextureFromImage(img); ph.file = fn; UnloadImage(img);
-        g_photos.push_back(ph);
-        while (g_photos.size() > 18) { UnloadTexture(g_photos[0].tex); g_photos.erase(g_photos.begin()); }
-        g_flash = 1.f; char b[120]; snprintf(b, sizeof(b), "Фото сохранено: %s", fn); Msg(b, 2.5f);
+        auto file=city::nextCaptureName(g_photoN,"photo","png",CaptureExists);
+        if(img.data && !file.empty() && ExportImage(img,file.c_str())) {
+            ImageResize(&img, 320, 180);
+            Photo ph; ph.tex=LoadTextureFromImage(img); ph.file=file;
+            g_photos.push_back(ph);
+            while(g_photos.size()>18) { UnloadTexture(g_photos[0].tex); g_photos.erase(g_photos.begin()); }
+            g_flash=1.f; char b[120]; snprintf(b,sizeof(b),"Фото сохранено: %s",file.c_str()); Msg(b,2.5f);
+        } else Msg("Не удалось сохранить фото. Проверьте свободное место",3.f);
+        if(img.data) UnloadImage(img);
     }
     if (g_rec && g_recAcc >= 1.f / VID_FPS) {
         g_recAcc -= 1.f / VID_FPS;
-        Image img = LoadImageFromScreen(); ImageResize(&img, 480, 270);
-        g_recVid.frames.push_back(img);
+        Image img = LoadImageFromScreen(); if (img.data) {
+            ImageResize(&img, 480, 270); g_recVid.frames.push_back(img);
+        }
     }
 }
 static void UpdateCameraApp(float dt) {
@@ -3492,26 +3727,29 @@ static void DrawFit(Texture2D blur, Texture2D tex, float dim) {
     if (dim > 0) DrawRectangle(0, 0, W, H, C(0, 0, 0, (int)(dim * 255)));
 }
 
-enum { A_PLAY, A_NEW, A_CTRL, A_QUIT };
+enum { A_PLAY, A_NEW, A_CTRL, A_SETTINGS, A_QUIT };
 struct MenuItem { const char* t; int id; };
 static int g_menuSel = 0;
 
+static int g_windowW = 1280, g_windowH = 720;
 static void ToggleFS() {
-    if (IsWindowFullscreen()) { ToggleFullscreen(); SetWindowSize(1280, 720); }
-    else { int m = GetCurrentMonitor(); SetWindowSize(GetMonitorWidth(m), GetMonitorHeight(m)); ToggleFullscreen(); }
+    if (IsWindowFullscreen()) { ToggleFullscreen(); SetWindowSize(g_windowW, g_windowH); }
+    else { g_windowW = GetScreenWidth(); g_windowH = GetScreenHeight(); int m = GetCurrentMonitor(); SetWindowSize(GetMonitorWidth(m), GetMonitorHeight(m)); ToggleFullscreen(); }
+    g_settings.fullscreen = IsWindowFullscreen(); SaveSettings();
 }
 
 static int UpdateMenu() {
     std::vector<MenuItem> items;
     if (g_inGame) { items.push_back({"ПРОДОЛЖИТЬ", A_PLAY}); items.push_back({"НОВАЯ ИГРА", A_NEW}); }
     else items.push_back({"ИГРАТЬ", A_NEW});
-    items.push_back({"УПРАВЛЕНИЕ", A_CTRL}); items.push_back({"ВЫХОД", A_QUIT});
+    items.push_back({"НАСТРОЙКИ", A_SETTINGS}); items.push_back({"УПРАВЛЕНИЕ", A_CTRL}); items.push_back({"ВЫХОД", A_QUIT});
     int W = GetScreenWidth(), H = GetScreenHeight(), n = (int)items.size();
     DrawFit(g_menuBlur, g_menuTex, 0.f);
-    float pw = 380.f, side = (W - H) * 0.5f, px;
+    g_menuSel = std::clamp(g_menuSel, 0, n-1);
+    float pw = std::min(380.f, W*.52f), side = (W - H) * 0.5f, px;
     if (side >= pw + 40.f) px = (W + H) * 0.5f + (side - pw) * 0.5f;
     else { px = W - pw - 24.f; DrawRectangle((int)px - 20, 0, (int)pw + 44, H, C(0, 0, 0, 150)); }
-    float bh = 64.f, gap = 16.f, y0 = H * 0.5f - (n * (bh + gap)) * 0.5f;
+    float bh = std::min(64.f,(H-90.f)/n-10.f), gap = 10.f, y0 = H * 0.5f - (n * (bh + gap)) * 0.5f;
     Vector2 mp = GetMousePosition(); int act = -1;
     if (IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S)) g_menuSel = (g_menuSel + 1) % n;
     if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W)) g_menuSel = (g_menuSel + n - 1) % n;
@@ -3522,7 +3760,7 @@ static int UpdateMenu() {
         bool sel = g_menuSel == i;
         DrawRectangleRec(r, sel ? C(255, 200, 30, 240) : C(20, 20, 26, 215));
         DrawRectangleLinesEx(r, 3, sel ? C(255, 255, 255) : C(255, 200, 30));
-        TxtC(items[i].t, r.x + r.width * 0.5f, r.y + 14, 34, sel ? C(20, 20, 24) : C(255, 255, 255));
+        TxtC(items[i].t, r.x + r.width * 0.5f, r.y + (bh-30.f)*.5f, std::min(32.f,bh*.65f), sel ? C(20, 20, 24) : C(255, 255, 255));
         if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) act = items[i].id;
     }
     if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)) act = items[g_menuSel].id;
@@ -3530,15 +3768,37 @@ static int UpdateMenu() {
     return act;
 }
 
+static void DrawSettings() {
+    int W=GetScreenWidth(), H=GetScreenHeight();
+    DrawFit(g_menuBlur,g_menuTex,.75f);
+    float pw=std::min(690.f,W-36.f), px=(W-pw)*.5f, py=20.f;
+    float rh=std::min(50.f,(H-125.f)/6.f), y=py+70.f;
+    DrawRectangleRounded({px,py,pw,H-40.f},.08f,8,C(11,20,36,240));
+    TxtC("НАСТРОЙКИ ИГРЫ",W*.5f,py+18,31,NavColor(),false);
+    auto row=[&](const char* name,const char* value,auto change) {
+        Txt(name,px+22,y+rh*.23f,std::min(21.f,rh*.58f),WHITE,false);
+        if(Btn(px+pw*.5f, y+4, pw*.46f, rh-8, value, std::min(20.f,rh*.51f), C(39,70,89))) change();
+        y+=rh;
+    };
+    row("Графика",QUALITY_NAMES[g_quality],[]{CycleQuality();});
+    char fps[32]; snprintf(fps,sizeof(fps),"%d кадров/с",g_settings.fps);
+    row("Ограничение FPS",fps,[]{g_settings.fps=g_settings.fps==30?60:g_settings.fps==60?120:30;SetTargetFPS(g_settings.fps);SaveSettings();});
+    row("Режим экрана",IsWindowFullscreen()?"Полный экран":"Окно",[]{ToggleFS();});
+    row("Счётчик FPS",g_settings.fpsCounter?"Включён":"Выключен",[]{g_settings.fpsCounter=!g_settings.fpsCounter;SaveSettings();});
+    char mouse[24]; snprintf(mouse,sizeof(mouse),"%d%%",g_settings.mouseSensitivity);
+    row("Чувствительность мыши",mouse,[]{g_settings.mouseSensitivity=g_settings.mouseSensitivity>=200?50:g_settings.mouseSensitivity+25;SaveSettings();});
+    TxtC("Для слабого ПК: низкая графика, 30 FPS. Настройки сохраняются.",W*.5f,y+5,16,C(167,193,211),false);
+    if (Btn(W*.5f-100,H-70,200,38,"Назад",20,C(38,99,111))||IsKeyPressed(KEY_ESCAPE)) g_scene=SC_MENU;
+}
 static void DrawControls() {
     int W = GetScreenWidth(), H = GetScreenHeight();
     DrawFit(g_menuBlur, g_menuTex, 0.55f);
     TxtC("УПРАВЛЕНИЕ", W * 0.5f, H * 0.12f, 52, C(255, 200, 30));
-    const char* L[] = {"W A S D  —  ходьба  /  газ, тормоз, руль", "Мышь  —  камера,   Shift  —  бег / ускорение авто,   Пробел  —  прыжок / ручник", "ЛКМ  —  огонь / удар,   колесо мыши или 1-0  —  выбор оружия (12 видов)", "F  —  сесть в машину / выйти,   M  —  карта города,   H  —  подсказки",
+    const char* L[] = {"W A S D  —  ходьба  /  газ, тормоз, руль", "Мышь  —  камера,   Shift  —  бег / ускорение авто,   Пробел  —  прыжок / ручник", "ЛКМ  —  огонь / удар,   колесо мыши или 1-0  —  выбор оружия (12 видов)", "F — сесть/выйти,  M — GPS (ЛКМ метка, ПКМ убрать),  H — подсказки",
                        "P  —  телефон: звонки 101 / 102 / 103 / 112, SMS жителям, интернет, камера, видео, селфи, галерея", "B  —  дать взятку полицейскому рядом;   Контакты  —  «Капитан Петров» (откупиться / заказать преследование)",
                        "G  —  качество графики,   T  —  перемотать час,   E  —  проверка документов (на смене ДПС/ППС)", "Камеры «Безопасный город» и свидетели сообщают о ваших преступлениях в полицию.", "3 звезды — SMS «Жёлтый уровень», 6 звёзд — «Красный уровень»: в небе появляются БПЛА.",
-                       "Скорая, пожарная и МЧС выезжают на происшествия, их можно вызвать с телефона.", "Esc  —  меню,   F11  —  окно / полный экран"};
-    for (int i = 0; i < 11; i++) TxtC(L[i], W * 0.5f, H * 0.24f + i * 38.f, 22, WHITE);
+                       "Скорая, пожарная и МЧС выезжают на происшествия, их можно вызвать с телефона.", "J — доставка, Y — сменить погоду; настройки графики в меню", "Esc — меню, F11 — окно / полный экран"};
+    for (int i = 0; i < (int)(sizeof(L)/sizeof(L[0])); i++) TxtC(Ell(L[i],W-40.f,20).c_str(), W*.5f,H*.21f + i*std::min(38.f,H*.054f),20,WHITE);
     TxtC("Enter / Esc — назад", W * 0.5f, H - 70.f, 22, C(255, 200, 30));
 }
 
@@ -3596,13 +3856,28 @@ static void LoadAssets() {
 // ----------------------------------------------------------------------------
 //  main
 // ----------------------------------------------------------------------------
-int main() {
-    SetConfigFlags(FLAG_VSYNC_HINT | FLAG_MSAA_4X_HINT);
-    InitWindow(1280, 720, "GTA Lipetsk");
+int main(int argc, char** argv) {
+    bool smoke = argc>1 && strcmp(argv[1],"--smoke-test")==0;
+    bool screenshots = smoke && argc>2 && strcmp(argv[2],"--screenshots")==0;
+    if (argc>1 && strcmp(argv[1],"--self-test")==0) {
+        BuildRoads(); BuildNavGraph();
+        if (nodes.size()<10 || edges.empty() || g_navGraph.size()!=nodes.size()) return 1;
+        auto route=city::shortestRoute(g_navGraph,NearestNode(M2W(250,207)),NearestNode(M2W(470,368)));
+        return route.nodes.empty() || route.length<=0 ? 2 : 0;
+    }
     ChangeDirectory(GetApplicationDirectory());
+    { std::ifstream in("lipetsk-settings.ini"); if(in) g_settings=city::readSettings(in); }
+    g_quality=g_settings.quality;
+    unsigned flags=FLAG_WINDOW_RESIZABLE;
+    if (g_quality==2) flags|=FLAG_MSAA_4X_HINT;
+    if (smoke) flags|=FLAG_WINDOW_HIDDEN;
+    SetConfigFlags(flags);
+    InitWindow(1280, 720, "GTA Lipetsk");
+    if (!IsWindowReady()) return 3;
+    SetWindowMinSize(640, 480);
     SetExitKey(KEY_NULL);
-    SetTargetFPS(144);
-    { int m = GetCurrentMonitor(); SetWindowSize(GetMonitorWidth(m), GetMonitorHeight(m)); ToggleFullscreen(); }  // полный экран
+    SetTargetFPS(smoke?0:g_settings.fps);
+    if (g_settings.fullscreen && !smoke) { int m = GetCurrentMonitor(); SetWindowSize(GetMonitorWidth(m), GetMonitorHeight(m)); ToggleFullscreen(); }
     rlSetClipPlanes(0.4, 2500.0);
     LoadAssets();
     g_cam.fovy = 65.f; g_cam.projection = CAMERA_PERSPECTIVE; g_cam.up = Vector3{0, 1, 0};
@@ -3611,6 +3886,30 @@ int main() {
     static const char* stageNames[] = {"Читаем карту города", "Прокладываем дороги", "Строим кварталы", "Сажаем деревья", "Выпускаем машины на дороги", "Расселяем жителей", "Почти готово"};
     const int NSTAGES = 7;
 
+    if (smoke) {
+        if (!g_mapTex.id || !g_font.texture.id) { CloseWindow(); return 4; }
+        BuildRoads(); BuildBuildings(); BuildTrees(); pl.p=SPAWN; BuildCams(); NewGame();
+        g_scene=SC_PLAY; g_skipMouse=3; UpdateCamera(0);
+        if (!SetWaypoint(NearestDestination(M2W(400,328)))) { CloseWindow(); return 5; }
+        StartCourier(); if(!g_delivery){CloseWindow(); return 6;}
+        // Render real frames through the same game renderer. Only the test can request screenshots.
+        for(int frame=0; frame<8; ++frame) {
+            if (frame==3) { g_weather=2; g_rainMix=.75f; g_weatherMix=.85f; }
+            BeginDrawing(); ClearBackground(BLACK); GfxFrame(); DrawSky();
+            rlDisableBackfaceCulling(); BeginMode3D(g_cam); if(g_shaderOn) BeginShaderMode(g_shader);
+            DrawWorld(false); if(g_shaderOn) EndShaderMode(); EndMode3D(); rlEnableBackfaceCulling(); DrawWeather();
+            DrawHUD(); if(frame==7) DrawBigMap();
+            if(screenshots && (frame==2||frame==6||frame==7)) {
+                rlDrawRenderBatchActive();
+                TakeScreenshot(frame==2?"gta-city.png":frame==6?"gta-rain.png":"gta-gps.png");
+            }
+            EndDrawing();
+        }
+        const int expected=pl.money+g_deliveryReward;
+        pl.p=nodes[g_navTarget].p; UpdateNavigation(0.5f);
+        if (g_delivery || pl.money!=expected || g_deliveries!=1) { CloseWindow(); return 7; }
+        CloseWindow(); return 0;
+    }
     while (!WindowShouldClose() && !g_quit) {
         float dt = Cl(GetFrameTime(), 0.f, 0.05f);
         if (IsKeyPressed(KEY_F11)) ToggleFS();
@@ -3639,8 +3938,12 @@ int main() {
                 if (a == A_NEW) NewGame();
                 g_inGame = true; g_scene = SC_PLAY; DisableCursor(); g_skipMouse = 3; UpdateCamera(dt);
             } else if (a == A_CTRL) g_scene = SC_CONTROLS;
+            else if (a == A_SETTINGS) g_scene = SC_SETTINGS;
             else if (a == A_QUIT) g_quit = true;
         } break;
+        case SC_SETTINGS:
+            DrawSettings();
+            break;
         case SC_CONTROLS:
             DrawControls();
             if (IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_ENTER) || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) g_scene = SC_MENU;
@@ -3649,13 +3952,19 @@ int main() {
         case SC_WASTED:
         case SC_BUSTED: {
             if (g_scene == SC_PLAY) {
-                if (IsKeyPressed(KEY_P) && !PhoneTyping()) TogglePhone();
-                if (IsKeyPressed(KEY_ESCAPE)) {
+                bool handledMap = g_bigMap;
+                if (g_bigMap) {
+                    if (IsKeyPressed(KEY_M) || IsKeyPressed(KEY_ESCAPE)) ToggleMap(false);
+                } else if (!g_phone && !g_pick && !g_doc.open && IsKeyPressed(KEY_M)) {
+                    ToggleMap(true); handledMap = true;
+                }
+                if (!handledMap && IsKeyPressed(KEY_P) && !PhoneTyping()) TogglePhone();
+                if (!handledMap && IsKeyPressed(KEY_ESCAPE)) {
                     if (g_pick) { g_pick = 0; Msg("Отменено", 1.5f); }
                     else if (g_phone) PhoneBack();
                     else { g_scene = SC_MENU; EnableCursor(); }
                 }
-                if (g_scene == SC_PLAY) {
+                if (g_scene == SC_PLAY && !handledMap && !g_bigMap) {
                     if (g_phone && g_app != PH_CAM) { g_msgT = std::max(0.f, g_msgT - dt); g_notifT = std::max(0.f, g_notifT - dt); UpdatePhoneLogic(dt); }   // мир на паузе, пока открыт телефон
                     else UpdatePlay(dt);
                 }
@@ -3675,6 +3984,7 @@ int main() {
             DrawFx();
             EndMode3D();                  // батч отправляется на GPU здесь
             rlEnableBackfaceCulling();
+            DrawWeather();
             CaptureFrames();              // фото/видео с телефона — до HUD
             if (g_phone && g_app == PH_CAM) { DrawCameraHud(); if (g_msgT > 0 && g_msg[0]) TxtC(g_msg, GetScreenWidth() * 0.5f, GetScreenHeight() * 0.12f, 28, WHITE); }
             else { DrawLabels(); DrawHUD(); if (g_phone) DrawPhone(); }
@@ -3684,6 +3994,7 @@ int main() {
         }
         EndDrawing();
     }
+    if (g_rec) StopRec();
     CloseWindow();
     return 0;
 }

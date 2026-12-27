@@ -1,0 +1,13 @@
+/build/
+/package/
+/GTA_Lipetsk
+/GTA_Lipetsk.exe
+*.obj
+*.o
+/lipetsk-settings.ini
+/GTA_Lipetsk_photo_*.png
+/GTA_Lipetsk_video_*.avi
+
+/gta-city.png
+/gta-gps.png
+/gta-rain.png

@@ -10,7 +10,7 @@ if(WIN32)
 endif()
 
 # raylib 5.x: берём установленную, иначе скачиваем автоматически
-find_package(raylib 5.0 QUIET)
+find_package(raylib 5.5 QUIET)
 if(NOT raylib_FOUND)
   include(FetchContent)
   set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -32,3 +32,15 @@ elseif(WIN32)
 endif()
 add_custom_command(TARGET GTA_Lipetsk POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/assets $<TARGET_FILE_DIR:GTA_Lipetsk>/assets)
+
+# A runnable distribution includes the assets, not just the executable.
+install(TARGETS GTA_Lipetsk RUNTIME DESTINATION .)
+install(DIRECTORY assets DESTINATION .)
+install(FILES README.md DESTINATION .)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(city_tools_test tests/city_tools_test.cpp)
+  add_test(NAME city_tools COMMAND city_tools_test)
+  add_test(NAME world_route COMMAND GTA_Lipetsk --self-test)
+endif()
